@@ -176,11 +176,13 @@ function Base44Backtest({ drawType }: { drawType: DrawType }) {
           <Field label="Test end" hint="Must be before the latest draw">
             <Input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
           </Field>
-          <Button onClick={run} loading={busy} disabled={!startDate || !endDate || !getAdminKey()}>
+          <Button onClick={run} loading={busy} disabled={!startDate || !endDate}>
             <Play size={15} /> Run backtest
           </Button>
           {!getAdminKey() ? (
-            <span className="pb-1 text-[11.5px] text-[var(--text-3)]">Add the admin key on the Scraper page to enable this.</span>
+            <span className="pb-1 text-[11.5px] text-[var(--text-3)]">
+              No admin key set — add it on the Scraper page only if the server rejects the request.
+            </span>
           ) : null}
         </div>
       </Card>
@@ -456,11 +458,13 @@ function SuperHybridBacktest() {
           <Field label="End (optional)">
             <Input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
           </Field>
-          <Button onClick={run} loading={busy} disabled={!getAdminKey()}>
+          <Button onClick={run} loading={busy}>
             <Play size={15} /> Run SuperHybrid backtest
           </Button>
           {!getAdminKey() ? (
-            <span className="pb-1 text-[11.5px] text-[var(--text-3)]">Add the admin key on the Scraper page to enable this.</span>
+            <span className="pb-1 text-[11.5px] text-[var(--text-3)]">
+              No admin key set — add it on the Scraper page only if the server rejects the request.
+            </span>
           ) : null}
         </div>
       </Card>
