@@ -2,7 +2,6 @@ import { useState, type ComponentType, type ReactNode } from 'react';
 import { Link, useLocation } from 'wouter';
 import {
   BarChart3,
-  Boxes,
   CreditCard,
   GitCompareArrows,
   History,
@@ -40,7 +39,6 @@ const userNav: NavItem[] = [
 const adminNav: NavItem[] = [
   { path: '/admin', label: 'Overview', icon: LayoutDashboard },
   { path: '/admin/scraper', label: 'Scraper', icon: Download },
-  { path: '/admin/models', label: 'Models', icon: Boxes },
   { path: '/admin/backtesting', label: 'Backtesting', icon: GitCompareArrows },
   { path: '/admin/users', label: 'Users', icon: Users },
   { path: '/admin/payments', label: 'Payments', icon: Receipt },

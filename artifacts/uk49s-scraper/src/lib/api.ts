@@ -127,57 +127,6 @@ export interface Prediction {
   sourceDate: string | null;
 }
 
-/** The engine's four tunable weights. */
-export interface EngineWeights {
-  hot: number;
-  overdue: number;
-  halfLife: number;
-  power: number;
-}
-
-export interface ModelInfo {
-  /** null when no champion has been locked yet (engine defaults are used). */
-  id: number | null;
-  drawType: DrawType | null;
-  version: string;
-  weights: EngineWeights;
-  threePlusCount: number | null;
-  avgHitsPerLine: number | null;
-  candidatesTested: number | null;
-  targetMet: boolean;
-  createdAt: string | null;
-  updatedAt: string | null;
-}
-
-export interface BacktestRun {
-  id?: number;
-  /** A valid run completed and resolved at least one draw. */
-  valid?: boolean;
-  /** Statistics are only counted since the active model was applied. */
-  statsSince?: string | null;
-  totalPredictions: number;
-  testPeriod: { startDate: string; endDate: string };
-  hitDistribution: { hits: number; lines: number; pct: number }[];
-  avgHits: number;
-  bestHits: number;
-  fourHitRate: number;
-  randomBaseline: number;
-  completedAt?: string | null;
-}
-
-export interface BacktestHistoryItem {
-  id: number;
-  /** False for zero-draw/failed runs kept only for audit. */
-  valid?: boolean;
-  testPeriod: { startDate: string; endDate: string };
-  totalPredictions: number;
-  avgHits: number | null;
-  bestHits: number | null;
-  fourHitRate: number | null;
-  randomBaseline: number | null;
-  completedAt: string | null;
-}
-
 /** The SuperHybrid strategy's eight configurable weights. */
 export interface SuperHybridWeights {
   existingModel: number;
@@ -286,103 +235,6 @@ export interface SuperHybridModelMeta {
   sourceSession: string;
 }
 
-export interface OptimizerRunItem {
-  id: number;
-  drawType?: DrawType;
-  status: string;
-  candidatesTested: number;
-  candidatesTotal: number;
-  threePlusCount: number;
-  targetMet: boolean;
-  avgHitsPerLine: number | null;
-  maxHits?: number | null;
-  stoppedReason?: string | null;
-  validationPeriod: { startDate: string | null; endDate: string | null };
-  errorMessage?: string | null;
-  startedAt?: string;
-  completedAt: string | null;
-}
-
-export interface OptimizerWindow {
-  drawType: DrawType;
-  earliestDrawDate: string;
-  latestDrawDate: string;
-  referenceDrawDate: string;
-  totalDraws: number;
-  trainingDrawsBeforeWindow: number;
-  validationStartDate: string;
-  validationEndDate: string;
-  validationDrawCount: number;
-  monthsCovered: number;
-  usedLargestAvailableWindow: boolean;
-}
-
-export interface OptimizerPreflightCheck {
-  name: string;
-  ok: boolean;
-  critical: boolean;
-  detail: string;
-}
-
-export type OptimizerJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
-
-export interface OptimizerJobState {
-  runId: number;
-  drawType: DrawType;
-  status: OptimizerJobStatus;
-  startedAt: string;
-  finishedAt: string | null;
-  elapsedMs: number;
-  candidatesTested: number;
-  candidatesTotal: number;
-  threePlusCount: number;
-  avgHitsPerLine: number | null;
-  targetMet: boolean;
-  weights: EngineWeights | null;
-  errorMessage: string | null;
-  hasResult: boolean;
-}
-
-export interface OptimizerPreflightResponse {
-  success: boolean;
-  drawType: DrawType;
-  ready: boolean;
-  window: OptimizerWindow;
-  checks: OptimizerPreflightCheck[];
-  candidates: number;
-  target: number;
-  activeJob: OptimizerJobState | null;
-}
-
-export interface OptimizerDiagnosticRow {
-  validationDrawDate: string;
-  drawType: DrawType;
-  trainingDrawCount: number;
-  trainingCutoff: string;
-  predictedMain: number[];
-  predictedBooster: number;
-  actualMain: number[];
-  actualBooster: number;
-  mainHits: number;
-  boosterHit: boolean;
-}
-
-export interface OptimizerDiagnosticReport {
-  drawType: DrawType;
-  window: OptimizerWindow;
-  weights: EngineWeights;
-  sampleRequested: number;
-  validationDrawCount: number;
-  predictionsGenerated: number;
-  predictionsFailed: number;
-  failures: { date: string; reason: string }[];
-  structureIssues: string[];
-  avgHits: number;
-  fourHitRate: number;
-  boosterHitRate: number;
-  rows: OptimizerDiagnosticRow[];
-}
-
 export interface ScrapeRun {
   id: number;
   drawType: DrawType;
@@ -438,21 +290,7 @@ export const api = {
     get<{ success: boolean; count: number; statsSince?: string | null; predictions: Prediction[] }>(
       `/api/predictions/history/${drawType}?limit=${limit}`,
     ),
-  getActiveModel: (drawType: DrawType) =>
-    get<{ success: boolean; model: ModelInfo }>(`/api/predictions/model/${drawType}`),
-  getModelHistory: (drawType: DrawType) =>
-    get<{ success: boolean; count: number; models: ModelInfo[] }>(
-      `/api/predictions/model/${drawType}/history`,
-    ),
 
-  getBacktestLatest: (drawType: DrawType) =>
-    get<{ success: boolean; statsSince?: string | null; backtest: BacktestRun }>(
-      `/api/backtest/latest/${drawType}`,
-    ),
-  getBacktestHistory: (drawType: DrawType) =>
-    get<{ success: boolean; count: number; statsSince?: string | null; backtests: BacktestHistoryItem[] }>(
-      `/api/backtest/history/${drawType}`,
-    ),
   getSuperHybridConfig: (drawType: DrawType) =>
     get<{ success: boolean; config: SuperHybridConfig }>(`/api/superhybrid/config/${drawType}`),
   // The live flip-flop call: the latest draw determines the opposite target.
@@ -471,10 +309,6 @@ export const api = {
       '/api/superhybrid/backtest',
       body,
     ),
-  getOptimizerHistory: (drawType: DrawType) =>
-    get<{ success: boolean; count: number; target: number; candidates: number; optimizationRuns: OptimizerRunItem[] }>(
-      `/api/optimizer/history/${drawType}`,
-    ),
 
   // -------------------------------------------------------------------------
   // Admin write endpoints (require the server-side ADMIN_API_KEY)
@@ -487,42 +321,6 @@ export const api = {
     forceRefresh?: boolean;
   }) => adminPost<Record<string, unknown>>('/api/data/ingest', body),
   getDataQuality: () => get<{ success: boolean } & Record<string, unknown>>('/api/data/quality'),
-  generatePrediction: (body: { drawType: DrawType; predictionDate?: string }) =>
-    adminPost<{ success: boolean; prediction: Prediction }>('/api/predictions/generate', body),
-  runBacktest: (body: {
-    drawType: DrawType;
-    testStartDate: string;
-    testEndDate: string;
-    weights?: EngineWeights;
-  }) => adminPost<{ success: boolean; backtest: BacktestRun }>('/api/backtest/run', body),
-
-  // Optimizer workflow (validation window, walk-forward tuning)
-  getOptimizerPreflight: (drawType: DrawType) =>
-    get<OptimizerPreflightResponse>(`/api/optimizer/preflight/${drawType}`),
-  startOptimizerRun: (body: {
-    drawType: DrawType;
-    maxTests?: number;
-    allowDuplicate?: boolean;
-  }) =>
-    adminPost<{
-      success: boolean;
-      runId: number;
-      window: OptimizerWindow;
-      job: OptimizerJobState;
-    }>('/api/optimizer/run', body),
-  getOptimizerStatus: (runId: number) =>
-    get<{ success: boolean; source: string; job: OptimizerJobState }>(`/api/optimizer/status/${runId}`),
-  getActiveOptimizerJob: (drawType: DrawType) =>
-    get<{ success: boolean; drawType: DrawType; job: OptimizerJobState | null }>(
-      `/api/optimizer/active/${drawType}`,
-    ),
-  cancelOptimizerRun: (runId: number) =>
-    adminPost<{ success: boolean; job: OptimizerJobState }>(`/api/optimizer/cancel/${runId}`, {}),
-  runOptimizerDiagnostic: (body: { drawType: DrawType; sampleSize?: number }) =>
-    adminPost<{ success: boolean; drawType: DrawType; report: OptimizerDiagnosticReport }>(
-      '/api/optimizer/diagnose',
-      body,
-    ),
 };
 
 export function parseJson<T>(value: string | null, fallback: T): T {

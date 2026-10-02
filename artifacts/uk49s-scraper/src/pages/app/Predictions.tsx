@@ -271,32 +271,31 @@ export default function Predictions() {
             />
           ) : (
             <div className="space-y-4 px-5 py-5">
-              <div className="flex flex-wrap gap-2">
-                <Badge tone="mint">base44</Badge>
-                <Badge tone={activeModel.targetMet ? 'mint' : 'neutral'}>
-                  {activeModel.targetMet ? 'target met' : 'below target'}
-                </Badge>
-                {activeModel.candidatesTested != null ? (
-                  <Badge tone="sky">{activeModel.candidatesTested} candidates</Badge>
-                ) : null}
-              </div>
-              <div>
-                <p className="eyebrow">Engine weights</p>
-                <div className="mt-3 space-y-2">
-                  {topWeights.map(([name, value]) => (
-                    <div key={name} className="flex items-center gap-3">
-                      <span className="w-24 truncate text-[11.5px] text-[var(--text-3)]">{name}</span>
-                      <div className="flex-1">
-                        <ProgressBar value={(value / maxWeight) * 100} tone="sky" />
-                      </div>
-                      <span className="mono w-12 text-right text-[11.5px] text-[var(--text-2)]">
-                        {value.toFixed(2)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
+                          <div className="flex flex-wrap gap-2">
+                            <Badge tone={activeModel.targetMet ? 'mint' : 'neutral'}>
+                              {activeModel.targetMet ? 'target met' : 'below target'}
+                            </Badge>
+                            {activeModel.candidatesTested != null ? (
+                              <Badge tone="sky">{activeModel.candidatesTested} candidates</Badge>
+                            ) : null}
+                          </div>
+                          <div>
+                            <p className="eyebrow">Engine weights</p>
+                            <div className="mt-3 space-y-2">
+                              {topWeights.map(([name, value]) => (
+                                <div key={name} className="flex items-center gap-3">
+                                  <span className="w-24 truncate text-[11.5px] text-[var(--text-3)]">{name}</span>
+                                  <div className="flex-1">
+                                    <ProgressBar value={(value / maxWeight) * 100} tone="sky" />
+                                  </div>
+                                  <span className="mono w-12 text-right text-[11.5px] text-[var(--text-2)]">
+                                    {value.toFixed(2)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
           )}
         </Card>
       </div>

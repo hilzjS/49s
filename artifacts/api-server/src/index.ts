@@ -1,8 +1,8 @@
 import app from "./app";
 import { pool } from "@workspace/db";
 import { logger } from "./lib/logger";
-import { recoverInterruptedJobs, shutdownOptimizerJobs } from "./lib/optimizer-jobs";
 import { runDailyPredictionUpdate, runDrawCheck } from "./lib/auto-predictions";
+import { purgeLegacyEngineData } from "./lib/purge-legacy";
 
 function resolvePortFromArgv(): string | undefined {
   const args = process.argv.slice(2);
@@ -70,17 +70,9 @@ async function verifyDatabaseConnection(): Promise<void> {
 }
 
 /**
- * Optimizer jobs live in the process. A restart therefore orphans any run that
- * was still queued/running, so those are marked failed on boot. A periodic sweep
- * covers the same case for jobs that die later (crashed worker, stalled run), so
- * a job can never stay permanently "running".
- */
-const OPTIMIZER_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
-
-/**
  * How often the app refreshes its latest results and (re)generates the next
- * prediction for each draw type. Runs shortly after boot and then hourly, so a
- * prediction is always ready for the upcoming draw without any manual action.
+ * prediction. Runs shortly after boot and then hourly, so a prediction is always
+ * ready for the upcoming draw without any manual action.
  */
 const AUTO_UPDATE_INTERVAL_MS = 60 * 60 * 1000;
 const AUTO_UPDATE_INITIAL_DELAY_MS = 15 * 1000;
@@ -110,14 +102,6 @@ function safeDrawCheck(): void {
   });
 }
 
-async function recoverOrphanedOptimizerJobs(): Promise<void> {
-  try {
-    await recoverInterruptedJobs("Interrupted by server restart — the optimizer run did not finish");
-  } catch (error) {
-    logger.error({ error }, "Failed to recover interrupted optimizer runs");
-  }
-}
-
 app.listen(port, (err) => {
   if (err) {
     logger.error({ err }, "Error listening on port");
@@ -125,37 +109,26 @@ app.listen(port, (err) => {
   }
 
   logger.info({ port }, "Server listening");
-    void verifyDatabaseConnection().then(() => recoverOrphanedOptimizerJobs());
+  void verifyDatabaseConnection().then(() => purgeLegacyEngineData());
 
-  const sweep = setInterval(() => {
-      void recoverInterruptedJobs("Optimizer run stalled — no progress was reported").catch((error: unknown) => {
-        // A failed sweep must never become an unhandled rejection: that would
-        // terminate the API process and take every endpoint down with it.
-        logger.error({ error }, "Optimizer stall sweep failed");
-      });
-    }, OPTIMIZER_SWEEP_INTERVAL_MS);
-    sweep.unref();
-  
-    // Automatic results refresh + prediction generation for the upcoming draw.
-    const autoUpdate = setInterval(safeAutoUpdate, AUTO_UPDATE_INTERVAL_MS);
-    autoUpdate.unref();
-  
-    const autoUpdateInitial = setTimeout(safeAutoUpdate, AUTO_UPDATE_INITIAL_DELAY_MS);
-    autoUpdateInitial.unref();
+  // Automatic results refresh + prediction generation for the upcoming draw.
+  const autoUpdate = setInterval(safeAutoUpdate, AUTO_UPDATE_INTERVAL_MS);
+  autoUpdate.unref();
 
-    // Minute-by-minute "awaiting draw" check: resolve pending predictions as
-    // soon as their result is published.
-    const drawCheck = setInterval(safeDrawCheck, DRAW_CHECK_INTERVAL_MS);
-    drawCheck.unref();
+  const autoUpdateInitial = setTimeout(safeAutoUpdate, AUTO_UPDATE_INITIAL_DELAY_MS);
+  autoUpdateInitial.unref();
 
-    const drawCheckInitial = setTimeout(safeDrawCheck, DRAW_CHECK_INITIAL_DELAY_MS);
-    drawCheckInitial.unref();
+  // Minute-by-minute "awaiting draw" check: resolve pending predictions as
+  // soon as their result is published.
+  const drawCheck = setInterval(safeDrawCheck, DRAW_CHECK_INTERVAL_MS);
+  drawCheck.unref();
+
+  const drawCheckInitial = setTimeout(safeDrawCheck, DRAW_CHECK_INITIAL_DELAY_MS);
+  drawCheckInitial.unref();
 
   const shutdown = (signal: string): void => {
     logger.info({ signal }, "Shutting down");
-    void shutdownOptimizerJobs()
-      .catch((error: unknown) => logger.error({ error }, "Failed to shut down optimizer jobs cleanly"))
-      .finally(() => process.exit(0));
+    process.exit(0);
   };
 
   process.once("SIGINT", () => shutdown("SIGINT"));

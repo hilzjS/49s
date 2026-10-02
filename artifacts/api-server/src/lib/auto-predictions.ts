@@ -4,7 +4,7 @@
  *   • `runDrawCheck` — every minute. While a prediction is "Awaiting draw", it
  *     quietly refreshes the latest results and matches the prediction as soon as
  *     the draw is recorded, then ensures the next draw's prediction exists.
- *   • `runDailyPredictionUpdate` — hourly. A recorded refresh plus the champion
+ *   • `runDailyPredictionUpdate` — hourly. A recorded refresh plus a prediction
  *     guarantee, so predictions and results stay current even when nothing is
  *     pending.
  *
@@ -17,23 +17,18 @@
  */
 
 import { db } from "@workspace/db";
-import { DRAW_TIMES, uk49sDraws, uk49sPredictions, type DrawType } from "@workspace/db/schema";
+import { DRAW_TIMES, uk49sPredictions, type DrawType } from "@workspace/db/schema";
 import { eq } from "drizzle-orm";
 import { refreshLatestDrawsQuietly, updateLatestDraws } from "./ingestion-service";
-import { getActiveModel, matchPredictionWithResult } from "./prediction-service";
+import { matchPredictionWithResult } from "./prediction-service";
 import { generateFlipFlopPrediction } from "./superhybrid-service";
-import { startOptimizerJob } from "./optimizer-jobs";
 import { logger } from "./logger";
-
-const DRAW_TYPES: DrawType[] = ["lunchtime", "teatime"];
 
 export interface DrawTypeUpdateResult {
   drawType: DrawType;
   predictionDate: string | null;
   generated: boolean;
   note: string | null;
-  tuned: boolean;
-  tuneNote: string | null;
 }
 
 export interface DailyUpdateReport {
@@ -66,23 +61,6 @@ export interface DrawCheckReport {
  * the hourly full update both ingest and generate, and must never overlap.
  */
 let cycleRunning = false;
-
-/** Tunes and locks a champion for a draw type when none exists yet. */
-async function ensureChampion(drawType: DrawType): Promise<{ tuned: boolean; note: string | null }> {
-  const existing = await getActiveModel(drawType);
-  if (existing) return { tuned: false, note: null };
-
-  const draws = await db.select().from(uk49sDraws).where(eq(uk49sDraws.drawType, drawType)).orderBy(uk49sDraws.drawDate);
-  if (draws.length < 20) {
-    return { tuned: false, note: `Not enough ${drawType} draws to tune yet (${draws.length})` };
-  }
-
-  const job = await startOptimizerJob({ drawType, draws, autoWindow: true });
-  return {
-    tuned: true,
-    note: `Tuned champion (${job.candidatesTested} candidates, ${job.threePlusCount} 3+ draws, target met: ${job.targetMet})`,
-  };
-}
 
 export async function runDailyPredictionUpdate(): Promise<DailyUpdateReport> {
   const startedAt = new Date().toISOString();
@@ -118,13 +96,7 @@ export async function runDailyPredictionUpdate(): Promise<DailyUpdateReport> {
     logger.info(
       {
         ingestionOk,
-        predictions: results.map((r) => ({
-          drawType: r.drawType,
-          date: r.predictionDate,
-          generated: r.generated,
-          note: r.note,
-          tuned: r.tuned,
-        })),
+        predictions: results.map((r) => ({ drawType: r.drawType, date: r.predictionDate, generated: r.generated, note: r.note })),
       },
       "Automatic update complete",
     );
@@ -253,8 +225,8 @@ function drawDue(predictionDate: string, drawType: DrawType): boolean {
 }
 
 /**
- * Steps 2 and 3 on their own: ensure a champion exists, then generate the single
- * **flip-flop** live prediction. Also used right after a manual result refresh.
+ * Generates the single **flip-flop** live prediction. Also used right after a
+ * manual result refresh.
  *
  * The live call always predicts the session opposite the latest actual draw, and
  * only after that source draw is recorded — so a Teatime prediction is never
@@ -262,67 +234,29 @@ function drawDue(predictionDate: string, drawType: DrawType): boolean {
  * a new draw writes nothing.
  */
 export async function runPredictionCycle(): Promise<DrawTypeUpdateResult[]> {
-  const results: DrawTypeUpdateResult[] = [];
-
-  // Keep the Base44 champion guarantee (used by the admin backtest/model pages).
-  for (const drawType of DRAW_TYPES) {
-    const result: DrawTypeUpdateResult = {
-      drawType,
-      predictionDate: null,
-      generated: false,
-      note: null,
-      tuned: false,
-      tuneNote: null,
-    };
-
-    try {
-      const tune = await ensureChampion(drawType);
-      result.tuned = tune.tuned;
-      result.tuneNote = tune.note;
-    } catch (error) {
-      // A tuning conflict (a run is already in progress) is not fatal.
-      result.tuneNote = error instanceof Error ? error.message : String(error);
-      logger.warn({ error, drawType }, "Automatic update: champion tuning skipped");
-    }
-
-    results.push(result);
-  }
-
-  // The live prediction is a single flip-flop step: latest draw → opposite
-  // session. Attach its outcome to that session's entry (tuning info is kept).
   try {
     const outcome = await generateFlipFlopPrediction();
-    const targetDrawType = outcome.target?.drawType;
-    const entry =
-      results.find((r) => r.drawType === targetDrawType) ?? {
-        drawType: (targetDrawType ?? "lunchtime") as DrawType,
-        predictionDate: null,
-        generated: false,
-        note: null,
-        tuned: false,
-        tuneNote: null,
-      };
-
-    entry.predictionDate = outcome.target?.targetDate ?? null;
-    entry.generated = outcome.success && outcome.created;
-    entry.note =
-      outcome.error ??
-      (outcome.created
-        ? `Flip-flop call from ${outcome.source?.drawType} ${outcome.source?.drawDate}`
-        : "Flip-flop call already exists for this target");
-
-    if (!results.includes(entry)) results.push(entry);
+    return [
+      {
+        drawType: outcome.target?.drawType ?? "lunchtime",
+        predictionDate: outcome.target?.targetDate ?? null,
+        generated: outcome.success && outcome.created,
+        note:
+          outcome.error ??
+          (outcome.created
+            ? `Flip-flop call from ${outcome.source?.drawType} ${outcome.source?.drawDate}`
+            : "Flip-flop call already exists for this target"),
+      },
+    ];
   } catch (error) {
     logger.error({ error }, "Automatic update: flip-flop prediction generation failed");
-    results.push({
-      drawType: "lunchtime",
-      predictionDate: null,
-      generated: false,
-      note: error instanceof Error ? error.message : String(error),
-      tuned: false,
-      tuneNote: null,
-    });
+    return [
+      {
+        drawType: "lunchtime",
+        predictionDate: null,
+        generated: false,
+        note: error instanceof Error ? error.message : String(error),
+      },
+    ];
   }
-
-  return results;
 }

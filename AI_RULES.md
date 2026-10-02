@@ -15,13 +15,10 @@
 
 ## Prediction Engines
 
-- The live/default engine is Base44: `lib/db/src/schema/base44-engine.ts`, four
-  weights (`hot`, `overdue`, `halfLife`, `power`). The old SuperHybrid v1/Hybrid/v3
-  *feature-weight* engines and the engine showdown were removed.
-- **SuperHybrid is a separate, selectable strategy**: `lib/db/src/schema/superhybrid-engine.ts`.
+- The live/default engine is SuperHybrid: `lib/db/src/schema/superhybrid-engine.ts`.
   It predicts each session from the latest completed draw of the **opposite**
   session (LUNCH→TEA, TEA→LUNCH) and adds a Flip-Flop transition feature. It reuses
-  the Base44 primitives and has its own eight weights.
+  the shared primitives and has its own eight weights.
 - SuperHybrid config is its own `uk49s_model_configs` row (`strategy = "superhybrid"`,
   status `archived`) so it is never selected as the active model and never
   auto-optimised. The active model (e.g. `vv1790135925577`) must not be modified.
@@ -31,11 +28,9 @@
   opposite session's next date, deletes any *pending* prediction whose flip-flop
   source draw is not recorded (premature, e.g. TEA before that day's LUNCH), and
   stores exactly one `uk49s_predictions` row — idempotent, never same-session.
-  The admin "Generate" button still uses the Base44 same-session engine.
+  The admin "Generate" button uses the SuperHybrid same-session engine.
 - UK 49s predictions are a 4-number main line + 1 booster; the booster is scored
   separately and never mixed into the main line.
-- The Base44 optimizer is the 392-candidate walk-forward tuner (`findChampionAsync`);
-  it locks a champion per draw type as the active `uk49s_model_configs` row.
 - Walk-forward evaluation must never train on the target draw or later.
 
 ## Library Rules

@@ -1,24 +1,21 @@
 /**
  * UK49s Comprehensive Tests
  *
- * Tests for the scraper, the single prediction engine (score + build + walk
- * forward), the walk-forward tuner, and data integrity.
+ * Tests for the scraper, the shared engine primitives (scoring) and data
+ * integrity. The prediction engine itself (SuperHybrid flip-flop) is covered by
+ * `superhybrid.test.ts`.
  */
 
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseRecords, type ScrapeStats } from "./uk49s-scraper";
 import {
-  DEFAULT_WEIGHTS,
+  DEFAULT_SCORING_WEIGHTS,
+  DRAW_TIMES,
   MAIN_COUNT,
   MIN_TRAIN,
-  buildGrid,
-  buildPredictions,
   drawToNumbers,
-  findChampion,
-  runBacktest,
   scoreNumbers,
-  toEngineDraws,
   type EngineDraw,
   type Uk49sDraw,
 } from "@workspace/db/schema";
@@ -95,7 +92,7 @@ test("Scraper: parses named month dates", () => {
 });
 
 // ============================================
-// ENGINE TESTS
+// ENGINE PRIMITIVE TESTS
 // ============================================
 
 function createMockDraw(date: string, drawType: "lunchtime" | "teatime", main: number[], booster: number): Uk49sDraw {
@@ -130,13 +127,30 @@ function createMockDraws(): Uk49sDraw[] {
   return draws;
 }
 
+/** Converts stored draws to the engine's newest-first shape (test-local). */
 function engineHistory(draws: Uk49sDraw[], drawType: "lunchtime" | "teatime"): EngineDraw[] {
-  return toEngineDraws(draws, drawType);
+  return draws
+    .filter((draw) => draw.drawType === drawType)
+    .sort((a, b) => a.drawDate.localeCompare(b.drawDate))
+    .map((draw) => ({
+      draw_date: draw.drawDate,
+      draw_time: DRAW_TIMES[drawType],
+      numbers: [
+        draw.mainNumber1,
+        draw.mainNumber2,
+        draw.mainNumber3,
+        draw.mainNumber4,
+        draw.mainNumber5,
+        draw.mainNumber6,
+      ],
+      bonus_numbers: [draw.boosterBall],
+    }))
+    .reverse();
 }
 
-test("Engine: scoreNumbers returns a score for every number in range", () => {
+test("Engine primitives: scoreNumbers returns a score for every number in range", () => {
   const history = engineHistory(createMockDraws(), "lunchtime");
-  const stats = scoreNumbers(history, "numbers", DEFAULT_WEIGHTS);
+  const stats = scoreNumbers(history, "numbers", DEFAULT_SCORING_WEIGHTS);
 
   assert.equal(stats.length, 49);
   for (const stat of stats) {
@@ -144,90 +158,6 @@ test("Engine: scoreNumbers returns a score for every number in range", () => {
     assert.ok(stat.score >= 0);
     assert.ok(stat.count >= 0);
   }
-});
-
-test("Engine: buildPredictions returns a balanced 4-number line plus one booster", () => {
-  const history = engineHistory(createMockDraws(), "lunchtime");
-  const sets = buildPredictions({ draws: history, targetDate: "2025-01-01", drawTime: "12:30", sets: 1 });
-
-  assert.equal(sets.length, 1);
-  const set = sets[0];
-  assert.equal(set.numbers.length, MAIN_COUNT);
-  assert.equal(set.bonus_numbers.length, 1);
-  assert.deepEqual(set.numbers, [...set.numbers].sort((a, b) => a - b));
-  assert.equal(new Set(set.numbers).size, MAIN_COUNT);
-  for (const n of set.numbers) assert.ok(n >= 1 && n <= 49);
-  assert.ok(set.bonus_numbers[0] >= 1 && set.bonus_numbers[0] <= 49);
-  assert.equal(set.is_free, true);
-  assert.ok(set.confidence >= 0 && set.confidence <= 0.99);
-});
-
-test("Engine: buildPredictions is deterministic for the same inputs", () => {
-  const history = engineHistory(createMockDraws(), "teatime");
-  const a = buildPredictions({ draws: history, targetDate: "2025-01-01", drawTime: "17:49", sets: 1 });
-  const b = buildPredictions({ draws: history, targetDate: "2025-01-01", drawTime: "17:49", sets: 1 });
-  assert.deepEqual(a, b);
-});
-
-// ============================================
-// WALK-FORWARD BACKTEST TESTS
-// ============================================
-
-test("Backtest: walk-forward produces scores and a hit distribution", () => {
-  const history = engineHistory(createMockDraws(), "lunchtime");
-  const report = runBacktest(history, 30, DEFAULT_WEIGHTS);
-
-  assert.ok(report.testedDraws > 0);
-  const sum = report.hitDistribution.reduce((acc, entry) => acc + entry.lines, 0);
-  assert.equal(sum, report.testedDraws * report.linesPerDraw);
-  assert.ok(report.randomBaseline > 0);
-});
-
-test("Backtest: no future data leakage — each run trains only on older draws", () => {
-  const history = engineHistory(createMockDraws(), "lunchtime");
-  const report = runBacktest(history, 5, DEFAULT_WEIGHTS);
-
-  // Rebuild the newest run's line from only the draws after it and compare.
-  const target = history[0];
-  const [fresh] = buildPredictions({
-    draws: history.slice(1),
-    targetDate: target.draw_date,
-    drawTime: target.draw_time,
-    sets: 1,
-    weights: DEFAULT_WEIGHTS,
-  });
-
-  assert.deepEqual(report.runs[0].bestLine, fresh.numbers);
-});
-
-test("Backtest: stops cleanly when there is not enough history to train", () => {
-  const history = engineHistory(createMockDraws().slice(0, 5), "lunchtime");
-  const report = runBacktest(history, 30, DEFAULT_WEIGHTS);
-  assert.equal(report.testedDraws, 0);
-});
-
-// ============================================
-// TUNER TESTS
-// ============================================
-
-test("Tuner: grid expands to 392 candidate weight sets", () => {
-  assert.equal(buildGrid().length, 392);
-  for (const weights of buildGrid()) {
-    assert.ok(weights.hot > 0 && weights.hot < 1);
-    assert.equal(weights.overdue, Math.round((1 - weights.hot) * 100) / 100);
-    assert.ok(weights.halfLife > 0);
-    assert.ok(weights.power > 0);
-  }
-});
-
-test("Tuner: findChampion picks a valid champion from the grid", () => {
-  const history = engineHistory(createMockDraws(), "lunchtime");
-  const champion = findChampion(history, 5);
-
-  assert.equal(champion.candidatesTested, 392);
-  assert.ok(buildGrid().some((w) => w.hot === champion.weights.hot && w.power === champion.weights.power));
-  assert.ok(champion.report.testedDraws > 0);
-  assert.equal(champion.report.targetMet, champion.report.threePlusCount >= champion.target);
 });
 
 // ============================================
@@ -242,7 +172,7 @@ test("Data Integrity: drawToNumbers helper works correctly", () => {
   assert.equal(result.booster, 49);
 });
 
-test("Data Integrity: toEngineDraws keeps a single draw type and exposes 6 mains", () => {
+test("Data Integrity: engine history keeps a single draw type and exposes 6 mains", () => {
   const history = engineHistory(createMockDraws(), "teatime");
   assert.ok(history.length > 0);
   for (const draw of history) {
@@ -263,6 +193,10 @@ test("Data Integrity: Booster Ball never appears in main numbers", () => {
 
 test("Data Integrity: MIN_TRAIN guards short histories", () => {
   assert.equal(MIN_TRAIN, 20);
+});
+
+test("Data Integrity: a prediction line is 4 main numbers", () => {
+  assert.equal(MAIN_COUNT, 4);
 });
 
 console.log("All UK49s comprehensive tests loaded.");

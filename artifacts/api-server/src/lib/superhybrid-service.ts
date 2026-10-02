@@ -1,12 +1,10 @@
 /**
  * SuperHybrid service — the DB-backed configuration and live flip-flop
- * prediction for the SuperHybrid strategy.
+ * prediction for the app's single prediction engine.
  *
- * IMPORTANT: SuperHybrid is a *separate, selectable* strategy. Its config is
- * stored as its own `uk49s_model_configs` row (strategy = "superhybrid") with
- * status "archived", so it is NEVER picked up as the active model by
- * `getActiveModel` / `getChampionWeights` (they filter status = "active"). The
- * existing model (including vv1790135925577) is left completely untouched.
+ * Its config lives in its own `uk49s_model_configs` row (version
+ * `superhybrid-v1`, strategy "superhybrid") and is identified by version, so
+ * legacy engine rows are never mistaken for it.
  *
  * SuperHybrid weights are configured but never auto-optimised here.
  *
@@ -40,7 +38,7 @@ import {
   type SuperHybridPrediction,
   type SuperHybridWeights,
 } from "@workspace/db/schema";
-import { and, desc, eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { getPredictionInfo, matchPredictionWithResult, type PredictionInfo } from "./prediction-service";
 import { logger } from "./logger";
 
@@ -110,8 +108,7 @@ async function readRow(drawType: DrawType) {
   const rows = await db
     .select()
     .from(uk49sModelConfigs)
-    .where(and(eq(uk49sModelConfigs.drawType, drawType), eq(uk49sModelConfigs.strategy, SUPERHYBRID_STRATEGY)))
-    .orderBy(desc(uk49sModelConfigs.createdAt))
+    .where(and(eq(uk49sModelConfigs.drawType, drawType), eq(uk49sModelConfigs.version, SUPERHYBRID_VERSION)))
     .limit(1);
   return rows[0] ?? null;
 }

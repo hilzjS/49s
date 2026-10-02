@@ -1,11 +1,8 @@
 /**
- * UK49s **SuperHybrid** strategy — cross-session predictions with Flip-Flop.
+ * UK49s **SuperHybrid** engine — the app's only prediction engine.
  *
- * This is a *separate, selectable* strategy that sits alongside the single
- * Base44 engine (`base44-engine.ts`). It does NOT replace or modify that engine,
- * the active model, its weights or its optimizer — it reuses the engine's
- * primitives (`scoreNumbers`, `weightedSample`, the deterministic PRNG) and adds
- * two things of its own:
+ * It builds on the shared primitives (`primitives.ts`: `scoreNumbers`,
+ * `weightedSample`, the deterministic PRNG) and adds two things of its own:
  *
  *   1. **Flip-Flop cycle.** The system alternates sessions forever:
  *        latest LUNCH  → predict the next TEA
@@ -35,7 +32,7 @@
 
 import {
   BONUS_COUNT,
-  DEFAULT_WEIGHTS,
+  DEFAULT_SCORING_WEIGHTS as DEFAULT_WEIGHTS,
   DRAW_TIMES,
   MAIN_COUNT,
   MAIN_MAX,
@@ -46,7 +43,7 @@ import {
   weightedSample,
   type EngineDraw,
   type NumberStat,
-} from "./base44-engine";
+} from "./primitives";
 import type { DrawType, Uk49sDraw } from "./uk49s";
 
 /** Strategy / version identifiers used by the model-config records. */
@@ -61,7 +58,7 @@ export const SUPERHYBRID_SHARPEN = 2.2;
 
 /** The eight configurable SuperHybrid weights. */
 export interface SuperHybridWeights {
-  /** Reused Base44 engine score over the target session's own history. */
+  /** Score over the target session's own history. */
   existingModel: number;
   /** Frequency in the opposite (source) session's history. */
   crossSession: number;
