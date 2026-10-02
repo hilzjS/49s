@@ -10,7 +10,7 @@ import {
   Target,
   TrendingUp,
 } from 'lucide-react';
-import { api, type DrawType, type Prediction } from '@/lib/api';
+import { api, backtestApi, type DrawType, type Prediction } from '@/lib/api';
 import { useAsync, formatDate, formatDateTime, greeting, type AsyncState } from '@/lib/useAsync';
 import { useAuth } from '@/lib/auth';
 import {
@@ -151,7 +151,7 @@ export default function Home() {
   const tea = useAsync(() => api.getLatestPrediction('teatime'), []);
   const lunchDraws = useAsync(() => api.getLatestDraws('lunchtime', 4), []);
   const teaDraws = useAsync(() => api.getLatestDraws('teatime', 4), []);
-  const backtest = useAsync(() => api.getBacktestLatest('lunchtime'), []);
+  const backtest = useAsync(() => backtestApi.getBacktestLatest('lunchtime'), []);
   const history = useAsync(() => api.getPredictionHistory('lunchtime', 5), []);
 
   const bt = backtest.data?.backtest;

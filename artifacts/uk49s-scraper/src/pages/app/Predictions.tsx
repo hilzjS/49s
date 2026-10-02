@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, RefreshCw, Sparkles, Target, TrendingUp, Wand2 } from 'lucide-react';
-import { api, type DrawType } from '@/lib/api';
+import { api, backtestApi, type DrawType } from '@/lib/api';
 import { useAsync, formatDate, formatDateTime } from '@/lib/useAsync';
 import { useAuth } from '@/lib/auth';
 import {
@@ -25,7 +25,7 @@ export default function Predictions() {
 
   const latest = useAsync(() => api.getLatestPrediction(drawType), [drawType]);
   const model = useAsync(() => api.getActiveModel(drawType), [drawType]);
-  const backtest = useAsync(() => api.getBacktestLatest(drawType), [drawType]);
+  const backtest = useAsync(() => backtestApi.getBacktestLatest(drawType), [drawType]);
   const history = useAsync(() => api.getPredictionHistory(drawType, 20), [drawType]);
 
   const label = drawType === 'lunchtime' ? 'Lunchtime' : 'Teatime';

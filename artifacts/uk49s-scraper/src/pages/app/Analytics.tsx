@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { BarChart3, Flame, Snowflake, Sparkles, TrendingUp } from 'lucide-react';
-import { api, type DrawType } from '@/lib/api';
+import { api, backtestApi, type DrawType } from '@/lib/api';
 import { useAsync, formatDate } from '@/lib/useAsync';
 import { BarFrequencyChart, CHART_COLORS, DonutChart, TrendAreaChart } from '@/components/charts';
 import {
@@ -50,7 +50,7 @@ export default function Analytics() {
   }, []);
 
   const model = useAsync(() => api.getActiveModel(drawType), [drawType]);
-  const backtest = useAsync(() => api.getBacktestLatest(drawType), [drawType]);
+  const backtest = useAsync(() => backtestApi.getBacktestLatest(drawType), [drawType]);
   const history = useAsync(() => api.getPredictionHistory(drawType, 60), [drawType]);
 
   const rows = useMemo(

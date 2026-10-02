@@ -323,6 +323,57 @@ export const api = {
   getDataQuality: () => get<{ success: boolean } & Record<string, unknown>>('/api/data/quality'),
 };
 
+// ---------------------------------------------------------------------------
+// Backtest result types (SuperHybrid only)
+// ---------------------------------------------------------------------------
+
+export interface SuperHybridBacktest {
+  id: number;
+  drawType: DrawType;
+  completedAt: string;
+  testPeriod: { startDate: string; endDate: string };
+  totalPredictions: number;
+  avgHits: number;
+  bestHits: number;
+  fourHitRate: number;
+  boosterRate: number;
+  randomBaseline: number;
+  hitDistribution: { hits: number; lines: number; pct: number }[];
+}
+
+export interface SuperHybridBacktestHistoryItem {
+  id: number;
+  drawType: DrawType;
+  completedAt: string;
+  testPeriod: { startDate: string; endDate: string };
+  totalPredictions: number;
+  avgHits: number;
+  bestHits: number;
+  fourHitRate: number;
+  randomBaseline: number;
+}
+
+export interface SuperHybridBacktestResponse {
+  success: boolean;
+  backtest: SuperHybridBacktest;
+}
+
+export interface SuperHybridBacktestHistoryResponse {
+  success: boolean;
+  backtests: SuperHybridBacktestHistoryItem[];
+}
+
+// ---------------------------------------------------------------------------
+// Backtest read endpoints (admin-only)
+// ---------------------------------------------------------------------------
+
+export const backtestApi = {
+  getBacktestLatest: (drawType: DrawType) =>
+    adminPost<SuperHybridBacktestResponse>(`/api/superhybrid/backtest/latest/${drawType}`),
+  getBacktestHistory: (drawType: DrawType, limit = 50) =>
+    adminPost<SuperHybridBacktestHistoryResponse>(`/api/superhybrid/backtest/history/${drawType}?limit=${limit}`),
+};
+
 export function parseJson<T>(value: string | null, fallback: T): T {
   if (!value) return fallback;
   try {

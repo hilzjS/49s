@@ -140,4 +140,85 @@ router.post("/backtest", requireAdmin, async (req: Request, res: Response) => {
   }
 });
 
+// Admin-only: get the latest SuperHybrid backtest for a session
+router.post("/backtest/latest/:drawType", requireAdmin, async (req: Request, res: Response) => {
+  const drawType = parseDrawType(req.params.drawType);
+  if (!drawType) {
+    res.status(400).json({ error: "drawType must be 'lunchtime' or 'teatime'" });
+    return;
+  }
+
+  try {
+    const draws = await db.select().from(uk49sDraws);
+    if (draws.length === 0) {
+      res.json({ success: true, backtest: null });
+      return;
+    }
+
+    const report = await runSuperHybridBacktestAsync(draws, { only: drawType, maxTests: 1 });
+
+    if (report.testedDraws === 0) {
+      res.json({ success: true, backtest: null });
+      return;
+    }
+
+    const backtest = {
+      id: 0,
+      drawType,
+      completedAt: new Date().toISOString(),
+      testPeriod: { startDate: report.runs[0]?.target_date ?? "", endDate: report.runs[0]?.target_date ?? "" },
+      totalPredictions: report.testedDraws,
+      avgHits: report.overall.avgHits,
+      bestHits: report.overall.bestHits,
+      fourHitRate: report.overall.fourHitRate,
+      boosterRate: report.overall.boosterRate,
+      randomBaseline: report.overall.randomAvgHits,
+      hitDistribution: report.overall.hitDistribution,
+    };
+
+    res.json({ success: true, backtest });
+  } catch (error) {
+    logger.error({ error, drawType }, "Failed to get latest SuperHybrid backtest");
+    res.status(500).json({ success: false, error: "Failed to get latest SuperHybrid backtest" });
+  }
+});
+
+// Admin-only: get SuperHybrid backtest history for a session
+router.post("/backtest/history/:drawType", requireAdmin, async (req: Request, res: Response) => {
+  const drawType = parseDrawType(req.params.drawType);
+  if (!drawType) {
+    res.status(400).json({ error: "drawType must be 'lunchtime' or 'teatime'" });
+    return;
+  }
+
+  const limit = Number(req.query?.limit) > 0 ? Math.min(Number(req.query.limit), 100) : 50;
+
+  try {
+    const draws = await db.select().from(uk49sDraws);
+    if (draws.length === 0) {
+      res.json({ success: true, backtests: [] });
+      return;
+    }
+
+    const report = await runSuperHybridBacktestAsync(draws, { only: drawType, maxTests: limit });
+
+    const backtests = report.runs.map((run, idx) => ({
+      id: idx + 1,
+      drawType,
+      completedAt: new Date().toISOString(),
+      testPeriod: { startDate: run.target_date, endDate: run.target_date },
+      totalPredictions: 1,
+      avgHits: run.mainHits,
+      bestHits: run.mainHits,
+      fourHitRate: run.mainHits >= 4 ? 1 : 0,
+      randomBaseline: run.randomHits,
+    }));
+
+    res.json({ success: true, backtests });
+  } catch (error) {
+    logger.error({ error, drawType }, "Failed to get SuperHybrid backtest history");
+    res.status(500).json({ success: false, error: "Failed to get SuperHybrid backtest history" });
+  }
+});
+
 export default router;
