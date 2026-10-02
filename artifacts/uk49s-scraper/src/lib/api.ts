@@ -120,6 +120,11 @@ export interface Prediction {
   actualMain: number[] | null;
   actualBooster: number | null;
   createdAt: string;
+  /** "superhybrid" for flip-flop calls; null for legacy rows. */
+  strategy: string | null;
+  /** For a flip-flop call: the source draw's session and date. */
+  sourceSession: DrawType | null;
+  sourceDate: string | null;
 }
 
 /** The engine's four tunable weights. */

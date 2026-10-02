@@ -25,6 +25,13 @@
 - SuperHybrid config is its own `uk49s_model_configs` row (`strategy = "superhybrid"`,
   status `archived`) so it is never selected as the active model and never
   auto-optimised. The active model (e.g. `vv1790135925577`) must not be modified.
+- The **live/automatic prediction cycle** is the SuperHybrid **flip-flop**
+  (`artifacts/api-server/src/lib/auto-predictions.ts` → `runPredictionCycle` →
+  `generateFlipFlopPrediction`): it resolves the *latest actual draw*, targets the
+  opposite session's next date, deletes any *pending* prediction whose flip-flop
+  source draw is not recorded (premature, e.g. TEA before that day's LUNCH), and
+  stores exactly one `uk49s_predictions` row — idempotent, never same-session.
+  The admin "Generate" button still uses the Base44 same-session engine.
 - UK 49s predictions are a 4-number main line + 1 booster; the booster is scored
   separately and never mixed into the main line.
 - The Base44 optimizer is the 392-candidate walk-forward tuner (`findChampionAsync`);

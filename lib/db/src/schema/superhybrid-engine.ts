@@ -176,6 +176,20 @@ export function flipFlopTargetOf(source: SessionDraw): { targetType: DrawType; t
 }
 
 /**
+ * The flip-flop source (session + date) that a target draw requires: a TEA
+ * target needs that day's LUNCH; a LUNCH target needs the previous day's TEA.
+ * Used to detect predictions created before their source draw was recorded.
+ */
+export function flipFlopSourceOf(
+  targetType: DrawType,
+  targetDate: string,
+): { sourceType: DrawType; sourceDate: string } {
+  return targetType === "teatime"
+    ? { sourceType: "lunchtime", sourceDate: targetDate }
+    : { sourceType: "teatime", sourceDate: addDaysIso(targetDate, -1) };
+}
+
+/**
  * The flip-flop source for a target: the *latest* draw in `before`, and only
  * when it is the opposite session to the target. Never reaches back to an older
  * opposite-session draw — a same-session latest draw yields no prediction.

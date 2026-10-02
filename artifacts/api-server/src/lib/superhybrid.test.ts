@@ -15,6 +15,7 @@ import {
   MIN_TRAIN,
   buildSuperHybridPrediction,
   drawTimeFor,
+  flipFlopSourceOf,
   flipFlopStats,
   flipFlopTargetOf,
   latestCompletedDraw,
@@ -293,6 +294,47 @@ test("SuperHybrid: every run has at least the minimum training history behind it
     ).length;
     assert.ok(history >= MIN_TRAIN, `expected ≥ ${MIN_TRAIN} prior draws, got ${history}`);
   }
+});
+
+// ---------------------------------------------------------------------------
+// 11 — the source a target requires (prematurity rule)
+// ---------------------------------------------------------------------------
+
+test("SuperHybrid: each target's flip-flop source is the opposite session before it", () => {
+  // A TEA target needs that day's LUNCH.
+  assert.deepEqual(flipFlopSourceOf("teatime", "2026-10-02"), {
+    sourceType: "lunchtime",
+    sourceDate: "2026-10-02",
+  });
+  // A LUNCH target needs the previous day's TEA.
+  assert.deepEqual(flipFlopSourceOf("lunchtime", "2026-10-02"), {
+    sourceType: "teatime",
+    sourceDate: "2026-10-01",
+  });
+});
+
+test("SuperHybrid: a TEA prediction is premature until that day's LUNCH is recorded", () => {
+  // History up to (and including) LUNCH 2026-10-01, with that day's TEA withheld.
+  const upToLunch = bothSessionDays(START, 31).filter(
+    (d) => !(d.drawDate === "2026-10-01" && d.drawType === "teatime"),
+  );
+  const recorded = new Set(asc(upToLunch).map((d) => `${d.draw_date}|${d.drawType}`));
+
+  // A stored TEA 2026-10-02 call is premature: its LUNCH 2026-10-02 source is absent.
+  const teaSource = flipFlopSourceOf("teatime", "2026-10-02");
+  assert.equal(recorded.has(`${teaSource.sourceDate}|${teaSource.sourceType}`), false);
+
+  // The latest actual draw is LUNCH 2026-10-01, so the only valid call is TEA 10-01.
+  const latest = latestCompletedDraw(asc(upToLunch));
+  assert.ok(latest);
+  assert.equal(latest.drawType, "lunchtime");
+  assert.equal(latest.draw_date, "2026-10-01");
+  assert.deepEqual(flipFlopTargetOf(latest), { targetType: "teatime", targetDate: "2026-10-01" });
+
+  const prediction = liveStep(upToLunch);
+  assert.ok(prediction);
+  assert.equal(prediction.target_date, "2026-10-01");
+  assert.equal(prediction.target_type, "teatime");
 });
 
 console.log("All SuperHybrid tests loaded.");

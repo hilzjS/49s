@@ -67,6 +67,11 @@ export interface PredictionInfo {
   actualMain: number[] | null;
   actualBooster: number | null;
   createdAt: Date;
+  /** Producing strategy ("superhybrid" for flip-flop calls, null for legacy rows). */
+  strategy: string | null;
+  /** For a flip-flop call: the source draw's session and date. */
+  sourceSession: DrawType | null;
+  sourceDate: string | null;
 }
 
 interface ChampionStats {
@@ -418,6 +423,7 @@ export async function getPredictionInfo(predictionId: number): Promise<Predictio
       status: uk49sPredictions.status,
       mainHits: uk49sPredictions.mainHits,
       boosterHit: uk49sPredictions.boosterHit,
+      componentScores: uk49sPredictions.componentScores,
       actualMain1: uk49sPredictions.actualMain1,
       actualMain2: uk49sPredictions.actualMain2,
       actualMain3: uk49sPredictions.actualMain3,
@@ -433,6 +439,27 @@ export async function getPredictionInfo(predictionId: number): Promise<Predictio
 
   if (prediction.length === 0) return null;
   const p = prediction[0];
+
+  // Provenance carried in the component-scores JSON (flip-flop calls record the
+  // strategy and their source draw; legacy base44 rows have neither).
+  let strategy: string | null = null;
+  let sourceSession: DrawType | null = null;
+  let sourceDate: string | null = null;
+  if (p.componentScores) {
+    try {
+      const meta = JSON.parse(p.componentScores) as {
+        strategy?: string;
+        source?: { drawType?: DrawType; drawDate?: string };
+      };
+      strategy = typeof meta.strategy === "string" ? meta.strategy : null;
+      if (meta.source?.drawType === "lunchtime" || meta.source?.drawType === "teatime") {
+        sourceSession = meta.source.drawType;
+      }
+      if (typeof meta.source?.drawDate === "string") sourceDate = meta.source.drawDate;
+    } catch {
+      // Ignore unparseable metadata — the numbers are unaffected.
+    }
+  }
 
   return {
     id: p.id,
@@ -451,6 +478,9 @@ export async function getPredictionInfo(predictionId: number): Promise<Predictio
         : null,
     actualBooster: p.actualBooster,
     createdAt: p.createdAt,
+    strategy,
+    sourceSession,
+    sourceDate,
   };
 }
 

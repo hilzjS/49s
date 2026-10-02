@@ -8,22 +8,20 @@
  *     guarantee, so predictions and results stay current even when nothing is
  *     pending.
  *
- * The next-draw prediction only ever targets the day after the latest recorded
- * draw, so it can never skip a draw whose result is missing. Both cycles share a
- * lock so they can never run (or generate) at the same time, and every step is
- * best-effort: a failure is logged and never crashes the server.
+ * The live call is a single **flip-flop** prediction: the latest actual draw's
+ * opposite session is the next target, generated only once that source draw is
+ * recorded. It can never skip a draw whose result is missing, never predicts the
+ * same session, and is idempotent (re-running without a new draw writes nothing).
+ * Both cycles share a lock so they can never run (or generate) at the same time,
+ * and every step is best-effort: a failure is logged and never crashes the server.
  */
 
 import { db } from "@workspace/db";
 import { DRAW_TIMES, uk49sDraws, uk49sPredictions, type DrawType } from "@workspace/db/schema";
 import { eq } from "drizzle-orm";
 import { refreshLatestDrawsQuietly, updateLatestDraws } from "./ingestion-service";
-import {
-  generateAndStorePrediction,
-  getActiveModel,
-  getNextPredictionDate,
-  matchPredictionWithResult,
-} from "./prediction-service";
+import { getActiveModel, matchPredictionWithResult } from "./prediction-service";
+import { generateFlipFlopPrediction } from "./superhybrid-service";
 import { startOptimizerJob } from "./optimizer-jobs";
 import { logger } from "./logger";
 
@@ -255,12 +253,18 @@ function drawDue(predictionDate: string, drawType: DrawType): boolean {
 }
 
 /**
- * Steps 2 and 3 on their own: ensure a champion exists, then generate the next
- * draw's prediction. Also used right after a manual result refresh.
+ * Steps 2 and 3 on their own: ensure a champion exists, then generate the single
+ * **flip-flop** live prediction. Also used right after a manual result refresh.
+ *
+ * The live call always predicts the session opposite the latest actual draw, and
+ * only after that source draw is recorded — so a Teatime prediction is never
+ * created before its day's Lunchtime result. It is idempotent: re-running without
+ * a new draw writes nothing.
  */
 export async function runPredictionCycle(): Promise<DrawTypeUpdateResult[]> {
   const results: DrawTypeUpdateResult[] = [];
 
+  // Keep the Base44 champion guarantee (used by the admin backtest/model pages).
   for (const drawType of DRAW_TYPES) {
     const result: DrawTypeUpdateResult = {
       drawType,
@@ -276,29 +280,48 @@ export async function runPredictionCycle(): Promise<DrawTypeUpdateResult[]> {
       result.tuned = tune.tuned;
       result.tuneNote = tune.note;
     } catch (error) {
-      // A tuning conflict (a run is already in progress) is not fatal — the
-      // prediction still uses whatever champion is currently locked.
+      // A tuning conflict (a run is already in progress) is not fatal.
       result.tuneNote = error instanceof Error ? error.message : String(error);
       logger.warn({ error, drawType }, "Automatic update: champion tuning skipped");
     }
 
-    try {
-      const predictionDate = await getNextPredictionDate(drawType);
-      result.predictionDate = predictionDate;
-
-      if (!predictionDate) {
-        result.note = `No ${drawType} draws recorded yet`;
-      } else {
-        const outcome = await generateAndStorePrediction(drawType, predictionDate);
-        result.generated = outcome.success;
-        result.note = outcome.success ? null : outcome.error ?? null;
-      }
-    } catch (error) {
-      result.note = error instanceof Error ? error.message : String(error);
-      logger.error({ error, drawType }, "Automatic update: prediction generation failed");
-    }
-
     results.push(result);
+  }
+
+  // The live prediction is a single flip-flop step: latest draw → opposite
+  // session. Attach its outcome to that session's entry (tuning info is kept).
+  try {
+    const outcome = await generateFlipFlopPrediction();
+    const targetDrawType = outcome.target?.drawType;
+    const entry =
+      results.find((r) => r.drawType === targetDrawType) ?? {
+        drawType: (targetDrawType ?? "lunchtime") as DrawType,
+        predictionDate: null,
+        generated: false,
+        note: null,
+        tuned: false,
+        tuneNote: null,
+      };
+
+    entry.predictionDate = outcome.target?.targetDate ?? null;
+    entry.generated = outcome.success && outcome.created;
+    entry.note =
+      outcome.error ??
+      (outcome.created
+        ? `Flip-flop call from ${outcome.source?.drawType} ${outcome.source?.drawDate}`
+        : "Flip-flop call already exists for this target");
+
+    if (!results.includes(entry)) results.push(entry);
+  } catch (error) {
+    logger.error({ error }, "Automatic update: flip-flop prediction generation failed");
+    results.push({
+      drawType: "lunchtime",
+      predictionDate: null,
+      generated: false,
+      note: error instanceof Error ? error.message : String(error),
+      tuned: false,
+      tuneNote: null,
+    });
   }
 
   return results;

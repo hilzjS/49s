@@ -98,6 +98,14 @@ function SessionPanel({
           <Balls main={prediction.predictedMain} booster={prediction.predictedBooster} size="lg" />
         </div>
         <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 text-[11.5px] text-[var(--text-3)]">
+          {prediction.sourceSession && prediction.sourceDate ? (
+            <span>
+              Source{' '}
+              <span className="mono text-[var(--text-2)]">
+                {prediction.sourceSession === 'lunchtime' ? 'LUNCH' : 'TEA'} {formatDate(prediction.sourceDate)}
+              </span>
+            </span>
+          ) : null}
           <span>
             Trained to <span className="mono text-[var(--text-2)]">{formatDate(prediction.trainingCutoff)}</span>
           </span>

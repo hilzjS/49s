@@ -22,22 +22,26 @@ import { db } from "@workspace/db";
 import {
   uk49sDraws,
   uk49sModelConfigs,
+  uk49sPredictions,
   DEFAULT_SUPERHYBRID_WEIGHTS,
   SUPERHYBRID_STRATEGY,
   SUPERHYBRID_VERSION,
   SUPERHYBRID_WEIGHT_ORDER,
   buildSuperHybridPrediction,
   drawTimeFor,
+  flipFlopSourceOf,
   flipFlopTargetOf,
   latestCompletedDraw,
   oppositeSession,
   sortChronological,
   toSessionDraws,
   type DrawType,
+  type SessionDraw,
   type SuperHybridPrediction,
   type SuperHybridWeights,
 } from "@workspace/db/schema";
 import { and, desc, eq } from "drizzle-orm";
+import { getPredictionInfo, matchPredictionWithResult, type PredictionInfo } from "./prediction-service";
 import { logger } from "./logger";
 
 export interface SuperHybridConfig {
@@ -222,5 +226,189 @@ export async function getSuperHybridNextPrediction(): Promise<
       },
       cycleKey: `${targetDate}|${targetType}`,
     },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Flip-flop live generation (the automatic prediction cycle)
+// ---------------------------------------------------------------------------
+
+/** Whether a stored prediction was produced by the flip-flop strategy. */
+function isFlipFlopRow(componentScores: string | null): boolean {
+  if (!componentScores) return false;
+  try {
+    return (JSON.parse(componentScores) as { strategy?: string }).strategy === SUPERHYBRID_STRATEGY;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Deletes any *pending* prediction that was created before its flip-flop source
+ * draw was recorded — e.g. a Teatime prediction for a day whose Lunchtime draw
+ * has not been published yet. Such a row is premature by construction: the
+ * flip-flop can only predict the session opposite the latest actual draw, after
+ * that draw exists. Matched (historical) rows are never touched.
+ */
+async function removePrematurePendingPredictions(allAsc: SessionDraw[]): Promise<number> {
+  const pending = await db
+    .select({
+      id: uk49sPredictions.id,
+      drawType: uk49sPredictions.drawType,
+      predictionDate: uk49sPredictions.predictionDate,
+    })
+    .from(uk49sPredictions)
+    .where(eq(uk49sPredictions.status, "pending"));
+
+  if (pending.length === 0) return 0;
+
+  const recorded = new Set(allAsc.map((draw) => `${draw.draw_date}|${draw.drawType}`));
+  const premature = pending.filter((p) => {
+    // Teatime on date D needs that day's Lunchtime; Lunchtime on date D needs
+    // the previous day's Teatime.
+    const { sourceType, sourceDate } = flipFlopSourceOf(p.drawType, p.predictionDate);
+    return !recorded.has(`${sourceDate}|${sourceType}`);
+  });
+
+  for (const row of premature) {
+    await db.delete(uk49sPredictions).where(eq(uk49sPredictions.id, row.id));
+    logger.warn(
+      { predictionId: row.id, drawType: row.drawType, predictionDate: row.predictionDate },
+      "Removed a premature prediction (its flip-flop source draw was not recorded)",
+    );
+  }
+  return premature.length;
+}
+
+export interface FlipFlopOutcome {
+  success: boolean;
+  /** True when a new row was written (or an existing one corrected). */
+  created: boolean;
+  target: { drawType: DrawType; targetDate: string } | null;
+  source: { drawType: DrawType; drawDate: string } | null;
+  prediction: PredictionInfo | null;
+  removedPremature: number;
+  error?: string;
+}
+
+/**
+ * The automatic prediction cycle's single step.
+ *
+ * 1. Resolve the chronologically latest actual draw.
+ * 2. The opposite session is the next target; its date is the next valid date.
+ * 3. Drop any premature pending prediction whose source draw is not recorded.
+ * 4. If a prediction already exists for that exact target, keep it (never a
+ *    duplicate); otherwise generate exactly one flip-flop prediction and store
+ *    it. Running repeatedly without a new draw changes nothing.
+ */
+export async function generateFlipFlopPrediction(): Promise<FlipFlopOutcome> {
+  const base: Omit<FlipFlopOutcome, "error"> = {
+    success: false,
+    created: false,
+    target: null,
+    source: null,
+    prediction: null,
+    removedPremature: 0,
+  };
+
+  const draws = await db.select().from(uk49sDraws);
+  if (draws.length === 0) return { ...base, error: "No draws are recorded yet." };
+
+  const allAsc = sortChronological(toSessionDraws(draws));
+  const source = latestCompletedDraw(allAsc);
+  if (!source) return { ...base, error: "No draws are recorded yet." };
+
+  // Latest draw → opposite target session → next valid date for that session.
+  const { targetType, targetDate } = flipFlopTargetOf(source);
+  const target = { drawType: targetType, targetDate };
+  const sourceRef = { drawType: source.drawType, drawDate: source.draw_date };
+
+  const removedPremature = await removePrematurePendingPredictions(allAsc);
+
+  const targetKey = `${targetDate}T${drawTimeFor(targetType)}`;
+  const before = allAsc.filter((draw) => `${draw.draw_date}T${draw.draw_time}` < targetKey);
+
+  const existing = await db
+    .select({ id: uk49sPredictions.id, componentScores: uk49sPredictions.componentScores })
+    .from(uk49sPredictions)
+    .where(and(eq(uk49sPredictions.predictionDate, targetDate), eq(uk49sPredictions.drawType, targetType)))
+    .limit(1);
+
+  const config = await getSuperHybridConfig(targetType);
+  const prediction = buildSuperHybridPrediction({ before, targetType, targetDate, weights: config.weights });
+  if (!prediction) {
+    return {
+      ...base,
+      target,
+      source: sourceRef,
+      removedPremature,
+      error: `Not enough history to build the ${targetType} flip-flop call (need at least ${20} prior draws).`,
+    };
+  }
+
+  const values = {
+    drawType: targetType,
+    predictionDate: targetDate,
+    predictedMain1: prediction.numbers[0],
+    predictedMain2: prediction.numbers[1],
+    predictedMain3: prediction.numbers[2],
+    predictedMain4: prediction.numbers[3],
+    predictedBooster: prediction.bonus_numbers[0],
+    modelConfigId: config.id,
+    trainingCutoff: source.draw_date,
+    componentScores: JSON.stringify({
+      strategy: SUPERHYBRID_STRATEGY,
+      version: config.version,
+      source: sourceRef,
+      weights: config.weights,
+      confidence: prediction.confidence,
+    }),
+    overallScore: prediction.confidence,
+    status: "pending" as const,
+    updatedAt: new Date(),
+  };
+
+  if (existing.length > 0) {
+    const id = existing[0].id;
+    if (isFlipFlopRow(existing[0].componentScores)) {
+      // Already the correct flip-flop call for this target — leave it untouched.
+      return {
+        success: true,
+        created: false,
+        target,
+        source: sourceRef,
+        prediction: await getPredictionInfo(id),
+        removedPremature,
+      };
+    }
+    // A legacy (same-session) row sat on this target — correct it in place so the
+    // live call is always the flip-flop prediction.
+    await db.update(uk49sPredictions).set(values).where(eq(uk49sPredictions.id, id));
+    await matchPredictionWithResult(id);
+    return {
+      success: true,
+      created: true,
+      target,
+      source: sourceRef,
+      prediction: await getPredictionInfo(id),
+      removedPremature,
+    };
+  }
+
+  const [stored] = await db.insert(uk49sPredictions).values(values).returning();
+  await matchPredictionWithResult(stored.id);
+
+  logger.info(
+    { targetType, targetDate, sourceType: source.drawType, sourceDate: source.draw_date },
+    "Generated flip-flop prediction (latest draw → opposite session)",
+  );
+
+  return {
+    success: true,
+    created: true,
+    target,
+    source: sourceRef,
+    prediction: await getPredictionInfo(stored.id),
+    removedPremature,
   };
 }
