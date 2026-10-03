@@ -189,6 +189,12 @@ export interface SuperHybridSessionMetrics {
   edgeVsRandom: number;
   edgeVsFrequency: number;
   hitDistribution: { hits: number; lines: number; pct: number }[];
+  /** 2+ hit rate. */
+  rate2Plus: number;
+  /** 3+ hit rate. */
+  rate3Plus: number;
+  /** Zero-hit rate. */
+  zeroHitRate: number;
 }
 
 export interface SuperHybridRun {
@@ -233,6 +239,63 @@ export interface SuperHybridModelMeta {
   lookback: number;
   targetSession: DrawType | 'both';
   sourceSession: string;
+}
+
+/** Extended SuperHybrid config with direction-specific weights and conditional flip-flop. */
+export interface SuperHybridExtendedConfig {
+  weights: SuperHybridWeights;
+  directionWeights: {
+    LUNCH_TO_TEA: SuperHybridWeights;
+    TEA_TO_LUNCH: SuperHybridWeights;
+  };
+  flipFlopStrength: number;
+  enableFlipFlop: boolean;
+  optimizationScore: {
+    bonus2: number;
+    bonus3: number;
+    bonus4: number;
+    penalty0: number;
+  };
+}
+
+export interface AblationConfig {
+  config: string;
+  label: string;
+  enabled: (keyof SuperHybridWeights)[];
+  metrics: SuperHybridSessionMetrics;
+}
+
+export interface AblationReport {
+  configs: AblationConfig[];
+  best: string;
+  bestScore: number;
+}
+
+export interface WalkForwardPhase {
+  name: 'TRAIN' | 'OPTIMIZE' | 'VALIDATE' | 'FREEZE' | 'OOS_TEST';
+  startDate: string;
+  endDate: string;
+  testedDraws: number;
+  metrics: SuperHybridSessionMetrics;
+  optimizationScore: number;
+}
+
+export interface WalkForwardReport {
+  phases: WalkForwardPhase[];
+  frozenConfig: SuperHybridExtendedConfig;
+  oosMetrics: SuperHybridSessionMetrics;
+  oosOptimizationScore: number;
+}
+
+export interface ComponentDiagnostic {
+  component: keyof SuperHybridWeights;
+  avgContribution: number;
+  oosImpact: number;
+}
+
+export interface DiagnosticsReport {
+  componentImpact: ComponentDiagnostic[];
+  ablation: AblationReport;
 }
 
 export interface ScrapeRun {
@@ -293,6 +356,8 @@ export const api = {
 
   getSuperHybridConfig: (drawType: DrawType) =>
     get<{ success: boolean; config: SuperHybridConfig }>(`/api/superhybrid/config/${drawType}`),
+  getSuperHybridExtendedConfig: (drawType: DrawType) =>
+    get<{ success: boolean; config: SuperHybridExtendedConfig }>(`/api/superhybrid/config/${drawType}`),
   // The live flip-flop call: the latest draw determines the opposite target.
   getSuperHybridPrediction: () =>
     get<{ success: boolean; prediction?: SuperHybridLivePrediction; error?: string }>(
@@ -309,6 +374,26 @@ export const api = {
       '/api/superhybrid/backtest',
       body,
     ),
+  runAblationBacktest: (body: {
+    drawType?: DrawType | null;
+    startDate?: string;
+    endDate?: string;
+    maxTests?: number;
+    weights?: Partial<SuperHybridWeights>;
+  }) =>
+    adminPost<{ success: boolean; report: AblationReport }>('/api/superhybrid/ablation', body),
+  runWalkForwardValidation: (body: {
+    drawType?: DrawType | null;
+    startDate?: string;
+    endDate?: string;
+    maxTests?: number;
+    weights?: Partial<SuperHybridWeights>;
+  }) =>
+    adminPost<{ success: boolean; report: WalkForwardReport }>('/api/superhybrid/walk-forward', body),
+  getSuperHybridDiagnostics: (drawType: DrawType) =>
+    adminPost<{ success: boolean; diagnostics: DiagnosticsReport }>('/api/superhybrid/diagnostics', {
+      drawType,
+    }),
 
   // -------------------------------------------------------------------------
   // Admin write endpoints (require the server-side ADMIN_API_KEY)
@@ -363,6 +448,21 @@ export interface SuperHybridBacktestHistoryResponse {
   backtests: SuperHybridBacktestHistoryItem[];
 }
 
+export interface SuperHybridAblationResponse {
+  success: boolean;
+  report: AblationReport;
+}
+
+export interface SuperHybridWalkForwardResponse {
+  success: boolean;
+  report: WalkForwardReport;
+}
+
+export interface SuperHybridDiagnosticsResponse {
+  success: boolean;
+  diagnostics: DiagnosticsReport;
+}
+
 // ---------------------------------------------------------------------------
 // Backtest read endpoints (admin-only)
 // ---------------------------------------------------------------------------
@@ -372,6 +472,12 @@ export const backtestApi = {
     adminPost<SuperHybridBacktestResponse>(`/api/superhybrid/backtest/latest/${drawType}`),
   getBacktestHistory: (drawType: DrawType, limit = 50) =>
     adminPost<SuperHybridBacktestHistoryResponse>(`/api/superhybrid/backtest/history/${drawType}?limit=${limit}`),
+  getAblation: (body: { drawType?: DrawType | null; startDate?: string; endDate?: string; maxTests?: number; weights?: Partial<SuperHybridWeights> }) =>
+    adminPost<SuperHybridAblationResponse>('/api/superhybrid/ablation', body),
+  getWalkForward: (body: { drawType?: DrawType | null; startDate?: string; endDate?: string; maxTests?: number; weights?: Partial<SuperHybridWeights> }) =>
+    adminPost<SuperHybridWalkForwardResponse>('/api/superhybrid/walk-forward', body),
+  getDiagnostics: (body: { drawType?: DrawType | null }) =>
+    adminPost<SuperHybridDiagnosticsResponse>('/api/superhybrid/diagnostics', body),
 };
 
 export function parseJson<T>(value: string | null, fallback: T): T {

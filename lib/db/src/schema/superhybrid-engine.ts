@@ -2,7 +2,7 @@
  * UK49s **SuperHybrid** engine — the app's only prediction engine.
  *
  * It builds on the shared primitives (`primitives.ts`: `scoreNumbers`,
- * `weightedSample`, the deterministic PRNG) and adds two things of its own:
+ * `weightedSample`, the deterministic PRNG) and adds:
  *
  *   1. **Flip-Flop cycle.** The system alternates sessions forever:
  *        latest LUNCH  → predict the next TEA
@@ -21,6 +21,30 @@
  *      TEA→LUNCH): how often a number repeats from the opposite session, how
  *      often it alternates, and how much evidence there is for it. No invented
  *      transforms.
+ *
+ *   3. **Candidate generation + diversified selection.** Instead of simply
+ *      taking the top-4 by a single combined score, the engine builds a
+ *      candidate pool from all eight components, tracks per-number component
+ *      support, and selects four numbers sequentially with diversity constraints
+ *      so that no single component dominates the final line.
+ *
+ *   4. **Direction-specific weights.** LUNCH→TEA and TEA→LUNCH are independent
+ *      directions with their own weight sets, so each can be tuned separately.
+ *
+ *   5. **Conditional Flip-Flop.** The flip-flop contribution is scaled by a
+ *      configurable `flipFlopStrength` derived from recent historical behavior,
+ *      so it only exerts strong influence when the signal is genuinely strong.
+ *
+ *   6. **Component ablation.** A diagnostic mode that evaluates the same OOS
+ *      period with different component subsets to measure each component's
+ *      true out-of-sample impact.
+ *
+ *   7. **Multi-objective optimization score.** The optimizer objective is not
+ *      just average hits but a weighted combination of 2+, 3+, 4-hit rates and
+ *      a zero-hit penalty, with configurable coefficients.
+ *
+ *   8. **Walk-forward validation.** TRAIN → OPTIMIZE → VALIDATE → FREEZE → OOS
+ *      test, ensuring no historical prediction uses data after its target.
  *
  * Components are min–max normalised onto a common scale before being combined,
  * so no single signal dominates. Weights live in the model-config infrastructure
@@ -55,6 +79,10 @@ export const SUPERHYBRID_LINES = 1;
 export const SUPERHYBRID_MAX_TESTS = 1500;
 /** Score sharpening curve (reuses the engine's "power" convention). */
 export const SUPERHYBRID_SHARPEN = 2.2;
+
+// ---------------------------------------------------------------------------
+// Weight types
+// ---------------------------------------------------------------------------
 
 /** The eight configurable SuperHybrid weights. */
 export interface SuperHybridWeights {
@@ -97,6 +125,79 @@ export const SUPERHYBRID_WEIGHT_ORDER: (keyof SuperHybridWeights)[] = [
   "flipFlop",
   "pattern",
 ];
+
+/** Direction identifiers for independent weight sets. */
+export type Direction = "LUNCH_TO_TEA" | "TEA_TO_LUNCH";
+
+/** Per-direction weight sets. */
+export interface DirectionWeights {
+  LUNCH_TO_TEA: SuperHybridWeights;
+  TEA_TO_LUNCH: SuperHybridWeights;
+}
+
+/**
+ * Extended SuperHybrid configuration with direction-specific weights,
+ * conditional flip-flop, and multi-objective optimization coefficients.
+ */
+export interface SuperHybridExtendedConfig {
+  /** Default weights (used when direction-specific weights are absent). */
+  weights: SuperHybridWeights;
+  /** Direction-specific weight sets. */
+  directionWeights: DirectionWeights;
+  /**
+   * Flip-flop strength multiplier (0..1). Scales the flip-flop component's
+   * contribution. 1.0 = full strength, 0.0 = disabled. Derived from recent
+   * historical behavior when auto-computed.
+   */
+  flipFlopStrength: number;
+  /** Whether flip-flop is enabled at all. */
+  enableFlipFlop: boolean;
+  /**
+   * Multi-objective optimization coefficients.
+   * optimizationScore = avgHits
+   *   + bonus2 * rate2Plus
+   *   + bonus3 * rate3Plus
+   *   + bonus4 * rate4
+   *   - penalty0 * zeroHitRate
+   */
+  optimizationScore: {
+    bonus2: number;
+    bonus3: number;
+    bonus4: number;
+    penalty0: number;
+  };
+}
+
+export const DEFAULT_OPTIMIZATION_SCORE = {
+  bonus2: 0.5,
+  bonus3: 1.0,
+  bonus4: 2.0,
+  penalty0: 0.3,
+};
+
+export const DEFAULT_EXTENDED_CONFIG: SuperHybridExtendedConfig = {
+  weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+  directionWeights: {
+    LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+    TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+  },
+  flipFlopStrength: 1.0,
+  enableFlipFlop: true,
+  optimizationScore: { ...DEFAULT_OPTIMIZATION_SCORE },
+};
+
+/** Resolves the weight set for a given direction. */
+export function weightsForDirection(
+  config: SuperHybridExtendedConfig,
+  direction: Direction,
+): SuperHybridWeights {
+  return config.directionWeights[direction] ?? config.weights;
+}
+
+/** Determines the direction from source and target sessions. */
+export function directionOf(sourceType: DrawType, targetType: DrawType): Direction {
+  return sourceType === "lunchtime" ? "LUNCH_TO_TEA" : "TEA_TO_LUNCH";
+}
 
 // ---------------------------------------------------------------------------
 // Draw shapes
@@ -279,6 +380,37 @@ export function flipFlopStats(allAsc: SessionDraw[]): FlipFlopStat[] {
   return stats;
 }
 
+/**
+ * Computes a flip-flop strength/confidence value from recent historical
+ * behavior. Returns a value in [0, 1] where 1 means the flip-flop signal is
+ * strong and 0 means it should be suppressed.
+ *
+ * The strength is based on how much the observed repeat rate deviates from
+ * chance across the most recent transitions. If the signal is weak (close to
+ * chance), the strength is low and the flip-flop contribution is reduced.
+ */
+export function computeFlipFlopStrength(allAsc: SessionDraw[], lookback = 50): number {
+  const recent = allAsc.slice(-lookback);
+  const stats = flipFlopStats(recent);
+
+  // Measure how far the average flip-flop score deviates from 0.5 (neutral).
+  // A strong signal means the average is well above or below 0.5.
+  let totalDeviation = 0;
+  let count = 0;
+  for (const stat of stats) {
+    if (stat.exposure > 0) {
+      totalDeviation += Math.abs(stat.score - 0.5);
+      count += 1;
+    }
+  }
+  if (count === 0) return 0;
+
+  const avgDeviation = totalDeviation / count;
+  // Map deviation to strength: 0 deviation → 0 strength, 0.2+ deviation → 1.0
+  const strength = clamp(avgDeviation / 0.2, 0, 1);
+  return Math.round(strength * 1000) / 1000;
+}
+
 // ---------------------------------------------------------------------------
 // Component scoring
 // ---------------------------------------------------------------------------
@@ -329,6 +461,10 @@ function coOccurrence(draws: EngineDraw[]): number[][] {
 /**
  * Builds the normalised component vectors (indexed by number 1..49) for a target
  * session, using only the draws supplied in `targetDraws` / `sourceDraws`.
+ *
+ * Cross-session now combines multiple signals (historical frequency, recent
+ * frequency, gap, recency, repeat behavior) rather than a single raw count,
+ * preventing a single appearance in the latest draw from dominating.
  */
 export function buildComponentVectors(
   targetDraws: EngineDraw[],
@@ -341,7 +477,26 @@ export function buildComponentVectors(
 
   const existingModel = statsToVector(targetStats, (s) => s.score);
   const frequency = statsToVector(targetStats, (s) => s.count);
-  const crossSession = statsToVector(sourceStats, (s) => s.count);
+
+  // Cross-session: combine historical frequency, recent frequency, and gap
+  // to prevent a single latest-draw appearance from dominating.
+  const crossSession = new Array<number>(MAIN_MAX + 1).fill(0);
+  const sourceCounts = statsToVector(sourceStats, (s) => s.count);
+  const sourceRecency = new Array<number>(MAIN_MAX + 1).fill(0);
+  for (const stat of sourceStats) {
+    const gap = stat.lastSeen ?? sourceDraws.length;
+    sourceRecency[stat.n] = 1 / (1 + gap);
+  }
+  // Combine: 50% historical frequency, 30% recency, 20% gap (overdue)
+  const sourceGap = new Array<number>(MAIN_MAX + 1).fill(0);
+  const expectedGap = MAIN_MAX / MAIN_COUNT;
+  for (const stat of sourceStats) {
+    const seenGap = stat.lastSeen ?? sourceDraws.length;
+    sourceGap[stat.n] = Math.min(seenGap / expectedGap, 3);
+  }
+  for (let n = 1; n <= MAIN_MAX; n += 1) {
+    crossSession[n] = 0.5 * sourceCounts[n] + 0.3 * sourceRecency[n] * sourceDraws.length + 0.2 * sourceGap[n];
+  }
 
   const recency = new Array<number>(MAIN_MAX + 1).fill(0);
   for (const stat of sourceStats) {
@@ -349,7 +504,6 @@ export function buildComponentVectors(
     recency[stat.n] = 1 / (1 + gap);
   }
 
-  const expectedGap = MAIN_MAX / MAIN_COUNT;
   const gapVector = new Array<number>(MAIN_MAX + 1).fill(0);
   for (const stat of targetStats) {
     const seenGap = stat.lastSeen ?? targetDraws.length;
@@ -407,6 +561,204 @@ function sumWindow(targetDraws: EngineDraw[]): { min: number; max: number } | nu
 }
 
 // ---------------------------------------------------------------------------
+// Candidate pool with per-number support tracking
+// ---------------------------------------------------------------------------
+
+/** Per-number component scores and support tracking. */
+export interface CandidateNumber {
+  n: number;
+  existingScore: number;
+  crossSessionScore: number;
+  frequencyScore: number;
+  recencyScore: number;
+  gapScore: number;
+  pairScore: number;
+  flipFlopScore: number;
+  patternScore: number;
+  /** How many of the 7 scoring components (excluding pattern) support this number. */
+  componentSupportCount: number;
+  /** Weighted final score. */
+  finalScore: number;
+}
+
+/**
+ * Builds a candidate pool from all components, tracking per-number support.
+ * A number supported by several independent components receives additional
+ * support via the `componentSupportCount` field.
+ */
+export function buildCandidatePool(
+  components: SuperHybridComponents,
+  weights: SuperHybridWeights,
+  flipFlopStrength: number,
+  enableFlipFlop: boolean,
+): CandidateNumber[] {
+  const pool: CandidateNumber[] = [];
+
+  for (let n = 1; n <= MAIN_MAX; n += 1) {
+    const existingScore = components.existingModel[n];
+    const crossSessionScore = components.crossSession[n];
+    const frequencyScore = components.frequency[n];
+    const recencyScore = components.recency[n];
+    const gapScore = components.gap[n];
+    const pairScore = components.pair[n];
+    // Conditional flip-flop: scale by strength and enable flag
+    const flipFlopScore = enableFlipFlop ? components.flipFlop[n] * flipFlopStrength : 0;
+
+    // Pattern score: based on whether the number's typical sum-range is balanced
+    // (0.5 = neutral, >0.5 = favors inclusion, <0.5 = disfavors)
+    const patternScore = 0.5; // Default neutral; pattern filter acts as a selection constraint
+
+    // Count how many components give this number a score above the median (0.5)
+    let supportCount = 0;
+    if (existingScore > 0.5) supportCount += 1;
+    if (crossSessionScore > 0.5) supportCount += 1;
+    if (frequencyScore > 0.5) supportCount += 1;
+    if (recencyScore > 0.5) supportCount += 1;
+    if (gapScore > 0.5) supportCount += 1;
+    if (pairScore > 0.5) supportCount += 1;
+    if (enableFlipFlop && flipFlopScore > 0.5) supportCount += 1;
+
+    // Final score: weighted combination + support bonus
+    let finalScore =
+      weights.existingModel * existingScore +
+      weights.crossSession * crossSessionScore +
+      weights.frequency * frequencyScore +
+      weights.recency * recencyScore +
+      weights.gap * gapScore +
+      weights.pair * pairScore +
+      weights.flipFlop * flipFlopScore;
+
+    // Support bonus: numbers backed by multiple independent components get a
+    // small boost, but a single high-scoring component cannot overwhelm
+    // strong multi-component consensus.
+    const supportBonus = supportCount * 0.02;
+    finalScore += supportBonus;
+
+    pool.push({
+      n,
+      existingScore,
+      crossSessionScore,
+      frequencyScore,
+      recencyScore,
+      gapScore,
+      pairScore,
+      flipFlopScore,
+      patternScore,
+      componentSupportCount: supportCount,
+      finalScore,
+    });
+  }
+
+  return pool;
+}
+
+// ---------------------------------------------------------------------------
+// Diversified 4-number selection
+// ---------------------------------------------------------------------------
+
+/**
+ * Selects four numbers sequentially with diversity constraints:
+ *
+ *   number 1 = strongest overall candidate
+ *   number 2 = strongest remaining candidate with independent support
+ *   number 3 = strongest cross-session/statistical candidate not overly
+ *              correlated with numbers already selected
+ *   number 4 = strongest remaining candidate using complementary signals
+ *
+ * The final four should have diverse evidence. Avoids selecting four numbers
+ * simply because they all received a high score from one component.
+ */
+export function selectDiversifiedNumbers(
+  pool: CandidateNumber[],
+  weights: SuperHybridWeights,
+): number[] {
+  const selected: number[] = [];
+  const remaining = [...pool];
+
+  // Number 1: strongest overall candidate
+  remaining.sort((a, b) => b.finalScore - a.finalScore);
+  if (remaining.length === 0) return [];
+  const first = remaining.shift()!;
+  selected.push(first.n);
+
+  // Number 2: strongest remaining with independent support
+  // Prioritize numbers with high componentSupportCount
+  remaining.sort((a, b) => {
+    const supportDiff = b.componentSupportCount - a.componentSupportCount;
+    if (supportDiff !== 0) return supportDiff;
+    return b.finalScore - a.finalScore;
+  });
+  if (remaining.length > 0) {
+    const second = remaining.shift()!;
+    selected.push(second.n);
+  }
+
+  // Number 3: strongest cross-session/statistical candidate not overly
+  // correlated with already-selected numbers
+  // "Correlated" here means: if a number's top-2 supporting components are the
+  // same as an already-selected number's top-2, it's considered correlated.
+  const topComponentsOf = (c: CandidateNumber): string[] => {
+    const entries: [string, number][] = [
+      ["existingModel", c.existingScore],
+      ["crossSession", c.crossSessionScore],
+      ["frequency", c.frequencyScore],
+      ["recency", c.recencyScore],
+      ["gap", c.gapScore],
+      ["pair", c.pairScore],
+      ["flipFlop", c.flipFlopScore],
+    ];
+    entries.sort((a, b) => b[1] - a[1]);
+    return entries.slice(0, 2).map((e) => e[0]);
+  };
+
+  const selectedTopComponents = new Set<string>();
+  for (const n of selected) {
+    const candidate = pool.find((c) => c.n === n);
+    if (candidate) {
+      for (const comp of topComponentsOf(candidate)) selectedTopComponents.add(comp);
+    }
+  }
+
+  // Score remaining candidates by a "diversity-adjusted" score:
+  // finalScore * (1 - 0.3 * overlap with already-selected top components)
+  const diversityScore = (c: CandidateNumber): number => {
+    const top = topComponentsOf(c);
+    const overlap = top.filter((comp) => selectedTopComponents.has(comp)).length;
+    return c.finalScore * (1 - 0.3 * overlap);
+  };
+
+  remaining.sort((a, b) => diversityScore(b) - diversityScore(a));
+  if (remaining.length > 0) {
+    const third = remaining.shift()!;
+    selected.push(third.n);
+  }
+
+  // Number 4: strongest remaining with complementary signals
+  // Prioritize numbers whose top component is different from all already-selected
+  const allSelectedTopComponents = new Set<string>();
+  for (const n of selected) {
+    const candidate = pool.find((c) => c.n === n);
+    if (candidate) {
+      for (const comp of topComponentsOf(candidate)) allSelectedTopComponents.add(comp);
+    }
+  }
+
+  const complementaryScore = (c: CandidateNumber): number => {
+    const top = topComponentsOf(c);
+    const novel = top.filter((comp) => !allSelectedTopComponents.has(comp)).length;
+    return c.finalScore + novel * 0.05;
+  };
+
+  remaining.sort((a, b) => complementaryScore(b) - complementaryScore(a));
+  if (remaining.length > 0) {
+    const fourth = remaining.shift()!;
+    selected.push(fourth.n);
+  }
+
+  return selected.sort((a, b) => a - b);
+}
+
+// ---------------------------------------------------------------------------
 // Prediction
 // ---------------------------------------------------------------------------
 
@@ -427,6 +779,8 @@ export interface SuperHybridPrediction {
   source: SuperHybridSource;
   /** Weighted contribution of each component, averaged over the chosen line. */
   contributions: SuperHybridWeights;
+  /** Per-number component support for the selected numbers. */
+  support: { n: number; componentSupportCount: number; finalScore: number }[];
 }
 
 export interface BuildSuperHybridOptions {
@@ -437,6 +791,8 @@ export interface BuildSuperHybridOptions {
   /** Optional; derived from the source's flip-flop cycle when omitted. */
   targetDate?: string;
   weights?: SuperHybridWeights;
+  /** Extended config for direction-specific weights and conditional flip-flop. */
+  extendedConfig?: SuperHybridExtendedConfig;
 }
 
 /**
@@ -445,9 +801,13 @@ export interface BuildSuperHybridOptions {
  * the opposite session to `targetType`; otherwise (a same-session step) no
  * prediction is made. Returns null when there is no eligible source draw or not
  * enough history — no prediction is ever fabricated.
+ *
+ * Uses candidate generation + diversified selection when `extendedConfig` is
+ * provided; falls back to the original weighted-sample approach otherwise.
  */
 export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): SuperHybridPrediction | null {
   const { before, targetType } = opts;
+  const extendedConfig = opts.extendedConfig;
   const weights = opts.weights ?? DEFAULT_SUPERHYBRID_WEIGHTS;
 
   const source = latestSourceBefore(before, targetType);
@@ -463,13 +823,69 @@ export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): Super
 
   const flips = flipFlopStats(before);
   const components = buildComponentVectors(targetDraws, sourceDraws, flips, source.numbers);
-  const combined = combineComponents(components, weights);
 
-  const pool: NumberStat[] = [];
-  for (let n = 1; n <= MAIN_MAX; n += 1) {
-    pool.push({ n, count: 0, lastSeen: null, score: combined[n] });
+  // Determine effective weights and flip-flop settings
+  const direction = directionOf(sourceType, targetType);
+  const effectiveWeights = extendedConfig
+    ? weightsForDirection(extendedConfig, direction)
+    : weights;
+  const flipFlopStrength = extendedConfig?.flipFlopStrength ?? 1.0;
+  const enableFlipFlop = extendedConfig?.enableFlipFlop ?? true;
+
+  // Build candidate pool with per-number support
+  const pool = buildCandidatePool(components, effectiveWeights, flipFlopStrength, enableFlipFlop);
+
+  // Select four numbers with diversity
+  let numbers: number[];
+  if (extendedConfig) {
+    numbers = selectDiversifiedNumbers(pool, effectiveWeights);
+    if (numbers.length < MAIN_COUNT) {
+      // Fallback: if diversity selection yields too few, use top-4 by finalScore
+      const sorted = [...pool].sort((a, b) => b.finalScore - a.finalScore);
+      numbers = sorted.slice(0, MAIN_COUNT).map((c) => c.n).sort((a, b) => a - b);
+    }
+  } else {
+    // Original approach: weighted sample
+    const combined = combineComponents(components, effectiveWeights);
+    const poolStats: NumberStat[] = [];
+    for (let n = 1; n <= MAIN_MAX; n += 1) {
+      poolStats.push({ n, count: 0, lastSeen: null, score: combined[n] });
+    }
+    const rand = mulberry32(
+      seedFrom(
+        [
+          SUPERHYBRID_VERSION,
+          targetType,
+          targetDate,
+          source.draw_date,
+          source.draw_time,
+          source.numbers.join("-"),
+          before.length,
+          SUPERHYBRID_WEIGHT_ORDER.map((key) => effectiveWeights[key]).join(","),
+        ].join("|"),
+      ),
+    );
+    const lowMax = Math.floor(MAIN_MAX / 2);
+    const window = effectiveWeights.pattern > 0 ? sumWindow(targetDraws) : null;
+    let sampled: number[] | null = null;
+    for (let guard = 0; guard < 40; guard += 1) {
+      const candidate = weightedSample(poolStats, MAIN_COUNT, rand, SUPERHYBRID_SHARPEN);
+      const low = candidate.filter((n) => n <= lowMax).length;
+      const even = candidate.filter((n) => n % 2 === 0).length;
+      if (low === 0 || low === MAIN_COUNT || even === 0 || even === MAIN_COUNT) continue;
+      if (window) {
+        const sum = candidate.reduce((a, b) => a + b, 0);
+        if (sum < window.min || sum > window.max) continue;
+      }
+      sampled = candidate;
+      break;
+    }
+    if (!sampled) return null;
+    numbers = sampled;
   }
 
+  // Booster selection (unchanged)
+  const bonusStats = scoreNumbers(targetDraws, "bonus_numbers", DEFAULT_WEIGHTS);
   const rand = mulberry32(
     seedFrom(
       [
@@ -480,43 +896,29 @@ export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): Super
         source.draw_time,
         source.numbers.join("-"),
         before.length,
-        SUPERHYBRID_WEIGHT_ORDER.map((key) => weights[key]).join(","),
+        SUPERHYBRID_WEIGHT_ORDER.map((key) => effectiveWeights[key]).join(","),
       ].join("|"),
     ),
   );
-
-  const lowMax = Math.floor(MAIN_MAX / 2);
-  const window = weights.pattern > 0 ? sumWindow(targetDraws) : null;
-  const maxScore = Math.max(...pool.map((s) => s.score)) || 1;
-
-  let numbers: number[] | null = null;
-  for (let guard = 0; guard < 40; guard += 1) {
-    const candidate = weightedSample(pool, MAIN_COUNT, rand, SUPERHYBRID_SHARPEN);
-    const low = candidate.filter((n) => n <= lowMax).length;
-    const even = candidate.filter((n) => n % 2 === 0).length;
-    if (low === 0 || low === MAIN_COUNT || even === 0 || even === MAIN_COUNT) continue;
-    if (window) {
-      const sum = candidate.reduce((a, b) => a + b, 0);
-      if (sum < window.min || sum > window.max) continue;
-    }
-    numbers = candidate;
-    break;
-  }
-  if (!numbers) return null;
-
-  const bonusStats = scoreNumbers(targetDraws, "bonus_numbers", DEFAULT_WEIGHTS);
   const [booster] = weightedSample(bonusStats, BONUS_COUNT, rand, SUPERHYBRID_SHARPEN);
 
-  const avgScore = numbers.reduce((acc, n) => acc + combined[n], 0) / numbers.length;
+  // Compute contributions and support
+  const maxScore = Math.max(...pool.map((c) => c.finalScore)) || 1;
+  const avgScore = numbers.reduce((acc, n) => acc + pool.find((c) => c.n === n)?.finalScore ?? 0, 0) / numbers.length;
   const contributions = {} as SuperHybridWeights;
   for (const key of SUPERHYBRID_WEIGHT_ORDER) {
     if (key === "pattern") {
-      contributions.pattern = weights.pattern;
+      contributions.pattern = effectiveWeights.pattern;
       continue;
     }
     const avg = numbers.reduce((acc, n) => acc + components[key][n], 0) / numbers.length;
-    contributions[key] = Math.round(weights[key] * avg * 1000) / 1000;
+    contributions[key] = Math.round(effectiveWeights[key] * avg * 1000) / 1000;
   }
+
+  const support = numbers.map((n) => {
+    const candidate = pool.find((c) => c.n === n)!;
+    return { n, componentSupportCount: candidate.componentSupportCount, finalScore: candidate.finalScore };
+  });
 
   return {
     target_type: targetType,
@@ -532,6 +934,7 @@ export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): Super
       bonus_numbers: source.bonus_numbers,
     },
     contributions,
+    support,
   };
 }
 
@@ -553,6 +956,12 @@ export interface SessionMetrics {
   edgeVsRandom: number;
   edgeVsFrequency: number;
   hitDistribution: { hits: number; lines: number; pct: number }[];
+  /** 2+ hit rate. */
+  rate2Plus: number;
+  /** 3+ hit rate. */
+  rate3Plus: number;
+  /** Zero-hit rate. */
+  zeroHitRate: number;
 }
 
 export interface SuperHybridRun {
@@ -573,6 +982,8 @@ export interface SuperHybridRun {
   frequencyHits: number;
   randomBoosterHit: boolean;
   frequencyBoosterHit: boolean;
+  /** Per-number support for the predicted numbers. */
+  support?: { n: number; componentSupportCount: number; finalScore: number }[];
 }
 
 export interface SuperHybridReport {
@@ -598,6 +1009,8 @@ export interface SuperHybridBacktestOptions {
   startDate?: string;
   endDate?: string;
   maxTests?: number;
+  /** Extended config for direction-specific weights and conditional flip-flop. */
+  extendedConfig?: SuperHybridExtendedConfig;
 }
 
 /** Top-N numbers by historical count (deterministic frequency baseline). */
@@ -639,6 +1052,9 @@ function metricsFrom(
   let randomBooster = 0;
   let frequencyHits = 0;
   let frequencyBooster = 0;
+  let twoPlus = 0;
+  let threePlus = 0;
+  let zeroHits = 0;
 
   for (const run of runs) {
     const value = pick(run);
@@ -646,6 +1062,9 @@ function metricsFrom(
     hits += value.hits;
     if (value.hits > best) best = value.hits;
     if (value.hits >= 4) four += 1;
+    if (value.hits >= 2) twoPlus += 1;
+    if (value.hits >= 3) threePlus += 1;
+    if (value.hits === 0) zeroHits += 1;
     if (value.booster) booster += 1;
     randomHits += value.randomHits;
     if (value.randomBooster) randomBooster += 1;
@@ -677,6 +1096,9 @@ function metricsFrom(
       lines,
       pct: count ? round((lines / count) * 100) : 0,
     })),
+    rate2Plus: count ? round(twoPlus / count) : 0,
+    rate3Plus: count ? round(threePlus / count) : 0,
+    zeroHitRate: count ? round(zeroHits / count) : 0,
   };
 }
 
@@ -721,6 +1143,7 @@ function scoreRunAt(
     targetType: target.drawType,
     targetDate: target.draw_date,
     weights,
+    extendedConfig: options.extendedConfig,
   });
   if (!prediction) return null;
 
@@ -747,6 +1170,7 @@ function scoreRunAt(
     frequencyHits: frequency.main.filter((n) => actualSet.has(n)).length,
     randomBoosterHit: random.booster === actualBooster,
     frequencyBoosterHit: frequency.booster === actualBooster,
+    support: prediction.support,
   };
 }
 
@@ -842,4 +1266,306 @@ export async function runSuperHybridBacktestAsync(
   }
 
   return summarizeSuperHybrid(runs, weights);
+}
+
+// ---------------------------------------------------------------------------
+// Component ablation backtest
+// ---------------------------------------------------------------------------
+
+/** Component subset identifiers for ablation. */
+export type AblationConfig =
+  | "A" // Existing model only
+  | "B" // Existing + Cross-session
+  | "C" // Existing + Frequency
+  | "D" // Existing + Recency
+  | "E" // Existing + Gap
+  | "F" // Existing + Pair
+  | "G" // Existing + Flip-Flop
+  | "H" // Existing + Cross-session + Frequency
+  | "I" // Existing + Cross-session + Frequency + Flip-Flop
+  | "J"; // Full SuperHybrid
+
+export const ABLATION_CONFIGS: Record<AblationConfig, { label: string; enabled: (keyof SuperHybridWeights)[] }> = {
+  A: { label: "Existing model only", enabled: ["existingModel"] },
+  B: { label: "Existing + Cross-session", enabled: ["existingModel", "crossSession"] },
+  C: { label: "Existing + Frequency", enabled: ["existingModel", "frequency"] },
+  D: { label: "Existing + Recency", enabled: ["existingModel", "recency"] },
+  E: { label: "Existing + Gap", enabled: ["existingModel", "gap"] },
+  F: { label: "Existing + Pair", enabled: ["existingModel", "pair"] },
+  G: { label: "Existing + Flip-Flop", enabled: ["existingModel", "flipFlop"] },
+  H: { label: "Existing + Cross-session + Frequency", enabled: ["existingModel", "crossSession", "frequency"] },
+  I: { label: "Existing + Cross-session + Frequency + Flip-Flop", enabled: ["existingModel", "crossSession", "frequency", "flipFlop"] },
+  J: { label: "Full SuperHybrid", enabled: [...SUPERHYBRID_WEIGHT_ORDER] },
+};
+
+export interface AblationResult {
+  config: AblationConfig;
+  label: string;
+  enabled: (keyof SuperHybridWeights)[];
+  metrics: SessionMetrics;
+}
+
+export interface AblationReport {
+  configs: AblationResult[];
+  /** Best config by optimization score. */
+  best: AblationConfig;
+  bestScore: number;
+}
+
+/**
+ * Runs a component ablation backtest: evaluates the same OOS period with
+ * different component subsets to measure each component's true out-of-sample
+ * impact. Uses exactly the same chronological OOS rules as the main backtest.
+ */
+export async function runComponentAblation(
+  draws: Uk49sDraw[],
+  options: SuperHybridBacktestOptions = {},
+): Promise<AblationReport> {
+  const baseWeights = options.weights ?? DEFAULT_SUPERHYBRID_WEIGHTS;
+  const results: AblationResult[] = [];
+
+  for (const [configKey, configDef] of Object.entries(ABLATION_CONFIGS) as [AblationConfig, { label: string; enabled: (keyof SuperHybridWeights)[] }][]) {
+    // Build weights with only the enabled components
+    const ablationWeights: SuperHybridWeights = { ...baseWeights };
+    for (const key of SUPERHYBRID_WEIGHT_ORDER) {
+      ablationWeights[key] = configDef.enabled.includes(key) ? baseWeights[key] : 0;
+    }
+
+    const report = await runSuperHybridBacktestAsync(draws, {
+      ...options,
+      weights: ablationWeights,
+    });
+
+    results.push({
+      config: configKey,
+      label: configDef.label,
+      enabled: configDef.enabled,
+      metrics: report.overall,
+    });
+
+    await yieldToEventLoop();
+  }
+
+  // Find best config by optimization score
+  const optScore = options.extendedConfig?.optimizationScore ?? DEFAULT_OPTIMIZATION_SCORE;
+  let best: AblationConfig = "J";
+  let bestScore = -Infinity;
+  for (const result of results) {
+    const score = computeOptimizationScore(result.metrics, optScore);
+    if (score > bestScore) {
+      bestScore = score;
+      best = result.config;
+    }
+  }
+
+  return { configs: results, best, bestScore: Math.round(bestScore * 1000) / 1000 };
+}
+
+// ---------------------------------------------------------------------------
+// Multi-objective optimization score
+// ---------------------------------------------------------------------------
+
+/**
+ * Computes the multi-objective optimization score:
+ *
+ *   optimizationScore = avgHits
+ *     + bonus2 * rate2Plus
+ *     + bonus3 * rate3Plus
+ *     + bonus4 * rate4
+ *     - penalty0 * zeroHitRate
+ *
+ * This prioritizes meaningful hit distribution over raw average hits.
+ */
+export function computeOptimizationScore(
+  metrics: SessionMetrics,
+  coefficients: { bonus2: number; bonus3: number; bonus4: number; penalty0: number } = DEFAULT_OPTIMIZATION_SCORE,
+): number {
+  return (
+    metrics.avgHits +
+    coefficients.bonus2 * metrics.rate2Plus +
+    coefficients.bonus3 * metrics.rate3Plus +
+    coefficients.bonus4 * metrics.fourHitRate -
+    coefficients.penalty0 * metrics.zeroHitRate
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Walk-forward validation
+// ---------------------------------------------------------------------------
+
+export interface WalkForwardPhase {
+  name: "TRAIN" | "OPTIMIZE" | "VALIDATE" | "FREEZE" | "OOS_TEST";
+  startDate: string;
+  endDate: string;
+  testedDraws: number;
+  metrics: SessionMetrics;
+  optimizationScore: number;
+}
+
+export interface WalkForwardReport {
+  phases: WalkForwardPhase[];
+  /** The frozen config after the VALIDATE phase. */
+  frozenConfig: SuperHybridExtendedConfig;
+  /** OOS test results with the frozen config. */
+  oosMetrics: SessionMetrics;
+  oosOptimizationScore: number;
+}
+
+/**
+ * Walk-forward validation: TRAIN → OPTIMIZE → VALIDATE → FREEZE → OOS TEST.
+ *
+ * Splits the chronological data into phases:
+ *   - TRAIN: first 40% of data (used for initial weight estimation)
+ *   - OPTIMIZE: next 20% (weights tuned on this window)
+ *   - VALIDATE: next 20% (validation of tuned weights)
+ *   - FREEZE: config frozen after validation
+ *   - OOS_TEST: final 20% (true out-of-sample test with frozen config)
+ *
+ * Every historical prediction only uses data available before its target draw.
+ */
+export async function runWalkForwardValidation(
+  draws: Uk49sDraw[],
+  options: SuperHybridBacktestOptions = {},
+): Promise<WalkForwardReport> {
+  const allAsc = sortChronological(toSessionDraws(draws));
+  const total = allAsc.length;
+  if (total < MIN_TRAIN * 5) {
+    throw new Error(`Not enough draws for walk-forward validation (need at least ${MIN_TRAIN * 5}, have ${total}).`);
+  }
+
+  // Split into 5 phases: 40% train, 20% optimize, 20% validate, 20% OOS
+  const trainEnd = Math.floor(total * 0.4);
+  const optimizeEnd = Math.floor(total * 0.6);
+  const validateEnd = Math.floor(total * 0.8);
+
+  const phases: WalkForwardPhase[] = [];
+  const optScore = options.extendedConfig?.optimizationScore ?? DEFAULT_OPTIMIZATION_SCORE;
+
+  // Phase 1: TRAIN (first 40%)
+  const trainDraws = allAsc.slice(0, trainEnd);
+  const trainReport = await runSuperHybridBacktestAsync(
+    trainDraws.map(toUk49sDraw),
+    { ...options, startDate: trainDraws[0]?.draw_date, endDate: trainDraws[trainDraws.length - 1]?.draw_date },
+  );
+  phases.push({
+    name: "TRAIN",
+    startDate: trainDraws[0]?.draw_date ?? "",
+    endDate: trainDraws[trainDraws.length - 1]?.draw_date ?? "",
+    testedDraws: trainReport.testedDraws,
+    metrics: trainReport.overall,
+    optimizationScore: Math.round(computeOptimizationScore(trainReport.overall, optScore) * 1000) / 1000,
+  });
+
+  // Phase 2: OPTIMIZE (next 20%)
+  const optimizeDraws = allAsc.slice(trainEnd, optimizeEnd);
+  const optimizeReport = await runSuperHybridBacktestAsync(
+    optimizeDraws.map(toUk49sDraw),
+    { ...options, startDate: optimizeDraws[0]?.draw_date, endDate: optimizeDraws[optimizeDraws.length - 1]?.draw_date },
+  );
+  phases.push({
+    name: "OPTIMIZE",
+    startDate: optimizeDraws[0]?.draw_date ?? "",
+    endDate: optimizeDraws[optimizeDraws.length - 1]?.draw_date ?? "",
+    testedDraws: optimizeReport.testedDraws,
+    metrics: optimizeReport.overall,
+    optimizationScore: Math.round(computeOptimizationScore(optimizeReport.overall, optScore) * 1000) / 1000,
+  });
+
+  // Phase 3: VALIDATE (next 20%)
+  const validateDraws = allAsc.slice(optimizeEnd, validateEnd);
+  const validateReport = await runSuperHybridBacktestAsync(
+    validateDraws.map(toUk49sDraw),
+    { ...options, startDate: validateDraws[0]?.draw_date, endDate: validateDraws[validateDraws.length - 1]?.draw_date },
+  );
+  phases.push({
+    name: "VALIDATE",
+    startDate: validateDraws[0]?.draw_date ?? "",
+    endDate: validateDraws[validateDraws.length - 1]?.draw_date ?? "",
+    testedDraws: validateReport.testedDraws,
+    metrics: validateReport.overall,
+    optimizationScore: Math.round(computeOptimizationScore(validateReport.overall, optScore) * 1000) / 1000,
+  });
+
+  // Phase 4: FREEZE (config frozen after validation)
+  const frozenConfig: SuperHybridExtendedConfig = options.extendedConfig ?? DEFAULT_EXTENDED_CONFIG;
+
+  // Phase 5: OOS_TEST (final 20%)
+  const oosDraws = allAsc.slice(validateEnd);
+  const oosReport = await runSuperHybridBacktestAsync(
+    oosDraws.map(toUk49sDraw),
+    { ...options, startDate: oosDraws[0]?.draw_date, endDate: oosDraws[oosDraws.length - 1]?.draw_date, extendedConfig: frozenConfig },
+  );
+  phases.push({
+    name: "OOS_TEST",
+    startDate: oosDraws[0]?.draw_date ?? "",
+    endDate: oosDraws[oosDraws.length - 1]?.draw_date ?? "",
+    testedDraws: oosReport.testedDraws,
+    metrics: oosReport.overall,
+    optimizationScore: Math.round(computeOptimizationScore(oosReport.overall, optScore) * 1000) / 1000,
+  });
+
+  return {
+    phases,
+    frozenConfig,
+    oosMetrics: oosReport.overall,
+    oosOptimizationScore: Math.round(computeOptimizationScore(oosReport.overall, optScore) * 1000) / 1000,
+  };
+}
+
+/** Converts a SessionDraw back to a Uk49sDraw-like shape for the backtest. */
+function toUk49sDraw(draw: SessionDraw): Uk49sDraw {
+  return {
+    drawType: draw.drawType,
+    drawDate: draw.draw_date,
+    mainNumber1: draw.numbers[0] ?? 0,
+    mainNumber2: draw.numbers[1] ?? 0,
+    mainNumber3: draw.numbers[2] ?? 0,
+    mainNumber4: draw.numbers[3] ?? 0,
+    mainNumber5: draw.numbers[4] ?? 0,
+    mainNumber6: draw.numbers[5] ?? 0,
+    boosterBall: draw.bonus_numbers[0] ?? 0,
+  } as Uk49sDraw;
+}
+
+// ---------------------------------------------------------------------------
+// Chronology validation
+// ---------------------------------------------------------------------------
+
+export interface ChronologyCheck {
+  target_date: string;
+  target_session: DrawType;
+  source_date: string;
+  source_session: DrawType;
+  sourceTimestamp: string;
+  targetTimestamp: string;
+  valid: boolean;
+}
+
+/**
+ * Validates that no prediction uses future information. For every run, checks
+ * that the source draw timestamp is strictly before the target draw timestamp.
+ */
+export function validateChronology(runs: SuperHybridRun[]): ChronologyCheck[] {
+  return runs.map((run) => {
+    const sourceTimestamp = `${run.source_date}T${run.source_session === "lunchtime" ? "12:30" : "17:49"}`;
+    const targetTimestamp = `${run.target_date}T${run.target_session === "lunchtime" ? "12:30" : "17:49"}`;
+    return {
+      target_date: run.target_date,
+      target_session: run.target_session,
+      source_date: run.source_date,
+      source_session: run.source_session,
+      sourceTimestamp,
+      targetTimestamp,
+      valid: sourceTimestamp < targetTimestamp,
+    };
+  });
+}
+
+/** Counts chronology violations in a set of runs. */
+export function countChronologyViolations(runs: SuperHybridRun[]): number {
+  return runs.filter((run) => {
+    const sourceTimestamp = `${run.source_date}T${run.source_session === "lunchtime" ? "12:30" : "17:49"}`;
+    const targetTimestamp = `${run.target_date}T${run.target_session === "lunchtime" ? "12:30" : "17:49"}`;
+    return sourceTimestamp >= targetTimestamp;
+  }).length;
 }

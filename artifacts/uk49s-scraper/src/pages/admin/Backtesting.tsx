@@ -1,15 +1,19 @@
 import { useEffect, useState } from 'react';
-import { FlaskConical, GitCompareArrows, Play, Shuffle, TrendingUp } from 'lucide-react';
+import { FlaskConical, GitCompareArrows, Play, Shuffle, TrendingUp, BarChart3, Clock } from 'lucide-react';
 import {
   api,
   getAdminKey,
   type DrawType,
   type SuperHybridConfig,
+  type SuperHybridExtendedConfig,
   type SuperHybridLivePrediction,
   type SuperHybridModelMeta,
   type SuperHybridReport,
   type SuperHybridRun,
   type SuperHybridWeights,
+  type AblationReport,
+  type WalkForwardReport,
+  type DiagnosticsReport,
 } from '@/lib/api';
 import { useAsync, formatDate, formatDateTime } from '@/lib/useAsync';
 import {
@@ -68,8 +72,16 @@ function MetricsGrid({ metrics, title, subtitle }: { metrics: SuperHybridSession
           <p className="stat-value-sm mt-1">{percent(metrics.fourHitRate)}</p>
         </div>
         <div>
-          <p className="eyebrow">Booster rate</p>
-          <p className="stat-value-sm mt-1">{percent(metrics.boosterRate)}</p>
+          <p className="eyebrow">2+ hit rate</p>
+          <p className="stat-value-sm mt-1">{percent(metrics.rate2Plus)}</p>
+        </div>
+        <div>
+          <p className="eyebrow">3+ hit rate</p>
+          <p className="stat-value-sm mt-1">{percent(metrics.rate3Plus)}</p>
+        </div>
+        <div>
+          <p className="eyebrow">Zero-hit rate</p>
+          <p className="stat-value-sm mt-1">{percent(metrics.zeroHitRate)}</p>
         </div>
         <div>
           <p className="eyebrow">Random</p>
@@ -188,6 +200,48 @@ function ConfigCard({ config }: { config: SuperHybridConfig }) {
   );
 }
 
+function ExtendedConfigCard({ config }: { config: SuperHybridExtendedConfig }) {
+  const [direction, setDirection] = useState<"LUNCH_TO_TEA" | "TEA_TO_LUNCH">("LUNCH_TO_TEA");
+  const currentWeights = config.directionWeights[direction];
+  const max = Math.max(0.001, ...WEIGHT_LABELS.map((w) => currentWeights[w.key]));
+
+  return (
+    <Card>
+      <PanelHeader
+        title="Direction-specific weights"
+        subtitle={`${config.version} · flip-flop strength ${config.flipFlopStrength.toFixed(2)} · ${config.enableFlipFlop ? 'ON' : 'OFF'}`}
+        right={<BarChart3 size={16} className="text-[var(--text-3)]" />}
+      />
+      <div className="flex gap-2 p-5 pb-3">
+        <Tabs
+          items={[
+            { value: 'LUNCH_TO_TEA', label: 'LUNCH → TEA' },
+            { value: 'TEA_TO_LUNCH', label: 'TEA → LUNCH' },
+          ]}
+          value={direction}
+          onChange={(value) => setDirection(value as "LUNCH_TO_TEA" | "TEA_TO_LUNCH")}
+        />
+      </div>
+      <div className="space-y-3 px-5">
+        {WEIGHT_LABELS.map(({ key, label }) => (
+          <div key={key} className="flex items-center gap-3">
+            <span className="w-36 truncate text-[11.5px] text-[var(--text-3)]">{label}</span>
+            <div className="flex-1">
+              <ProgressBar value={(currentWeights[key] / max) * 100} tone="violet" />
+            </div>
+            <span className="mono w-12 text-right text-[11.5px] text-[var(--text-2)]">{currentWeights[key].toFixed(2)}</span>
+          </div>
+        ))}
+      </div>
+      <div className="border-t border-[var(--line)] p-5">
+        <p className="text-[11.5px] text-[var(--text-3)]">
+          Optimization coefficients: bonus2={config.optimizationScore.bonus2}, bonus3={config.optimizationScore.bonus3}, bonus4={config.optimizationScore.bonus4}, penalty0={config.optimizationScore.penalty0}
+        </p>
+      </div>
+    </Card>
+  );
+}
+
 function ExampleCard({ run, direction }: { run: SuperHybridRun | null; direction: string }) {
   if (!run) return null;
   return (
@@ -219,6 +273,128 @@ function ExampleCard({ run, direction }: { run: SuperHybridRun | null; direction
   );
 }
 
+function ChronologyCheck({ runs }: { runs: SuperHybridRun[] }) {
+  const valid = runs.filter((run) => {
+    const sourceTs = `${run.source_date}T${run.source_session === 'lunchtime' ? '12:30' : '17:49'}`;
+    const targetTs = `${run.target_date}T${run.target_session === 'lunchtime' ? '12:30' : '17:49'}`;
+    return sourceTs < targetTs;
+  }).length;
+  const total = runs.length;
+
+  return (
+    <Card>
+      <PanelHeader
+        title="Chronology check"
+        subtitle="Source timestamp &lt; target timestamp for every prediction"
+        right={<Clock size={16} className="text-[var(--text-3)]" />}
+      />
+      <div className="grid grid-cols-2 gap-4 p-5 sm:grid-cols-4">
+        <div>
+          <p className="eyebrow">Total runs</p>
+          <p className="stat-value-sm mt-1">{total}</p>
+        </div>
+        <div>
+          <p className="eyebrow">Valid</p>
+          <p className="stat-value-sm mt-1 text-[var(--mint)]">{valid}</p>
+        </div>
+        <div>
+          <p className="eyebrow">Violations</p>
+          <p className="stat-value-sm mt-1 text-[var(--coral)]">{total - valid}</p>
+        </div>
+        <div>
+          <p className="eyebrow">Status</p>
+          <p className="stat-value-sm mt-1">{valid === total ? '✓ Clean' : '✗ Issues'}</p>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function AblationCard({ report }: { report: AblationReport }) {
+  return (
+    <Card>
+      <PanelHeader
+        title="Component ablation"
+        subtitle="OOS impact of each component subset"
+        right={<BarChart3 size={16} className="text-[var(--text-3)]" />}
+      />
+      <div className="space-y-2 p-5">
+        {report.configs.map((cfg) => (
+          <div key={cfg.config} className="flex items-center gap-3">
+            <span className="w-10 mono text-[11.5px] text-[var(--text-3)]">{cfg.config}</span>
+            <span className="w-48 truncate text-[11.5px] text-[var(--text-3)]">{cfg.label}</span>
+            <div className="flex-1">
+              <ProgressBar value={cfg.metrics.avgHits * 100} tone={cfg.config === report.best ? 'mint' : 'sky'} />
+            </div>
+            <span className="mono w-20 text-right text-[11.5px] text-[var(--text-2)]">
+              {cfg.metrics.avgHits.toFixed(3)} avg · {percent(cfg.metrics.rate2Plus)} 2+ · {percent(cfg.metrics.fourHitRate)} 4
+            </span>
+          </div>
+        ))}
+        <p className="text-[11.5px] text-[var(--text-3)]">
+          Best config: <span className="mono text-[var(--mint)]">{report.best}</span> (score {report.bestScore.toFixed(3)})
+        </p>
+      </div>
+    </Card>
+  );
+}
+
+function WalkForwardCard({ report }: { report: WalkForwardReport }) {
+  return (
+    <Card>
+      <PanelHeader
+        title="Walk-forward validation"
+        subtitle="TRAIN → OPTIMIZE → VALIDATE → FREEZE → OOS TEST"
+        right={<GitCompareArrows size={16} className="text-[var(--text-3)]" />}
+      />
+      <div className="space-y-2 p-5">
+        {report.phases.map((phase) => (
+          <div key={phase.name} className="flex items-center gap-3">
+            <span className="w-20 mono text-[11.5px] text-[var(--text-3)]">{phase.name}</span>
+            <span className="w-36 truncate text-[11.5px] text-[var(--text-3)]">{phase.startDate} → {phase.endDate}</span>
+            <span className="mono w-16 text-right text-[11.5px] text-[var(--text-2)]">{phase.testedDraws} draws</span>
+            <span className="mono w-20 text-right text-[11.5px] text-[var(--text-2)]">avg {phase.metrics.avgHits.toFixed(3)}</span>
+            <span className="mono w-20 text-right text-[11.5px] text-[var(--text-2)]">score {phase.optimizationScore.toFixed(3)}</span>
+          </div>
+        ))}
+        <div className="border-t border-[var(--line)] pt-2 mt-2">
+          <p className="text-[11.5px] text-[var(--text-3)]">
+            OOS: {report.oosMetrics.avgHits.toFixed(3)} avg · {percent(report.oosMetrics.rate2Plus)} 2+ · {percent(report.oosMetrics.fourHitRate)} 4 · score {report.oosOptimizationScore.toFixed(3)}
+          </p>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function DiagnosticsCard({ diagnostics }: { diagnostics: DiagnosticsReport }) {
+  return (
+    <Card>
+      <PanelHeader
+        title="Component effectiveness"
+        subtitle="OOS impact from ablation (not weighted contribution)"
+        right={<BarChart3 size={16} className="text-[var(--text-3)]" />}
+      />
+      <div className="space-y-2 p-5">
+        {diagnostics.componentImpact.map((item) => {
+          const label = WEIGHT_LABELS.find((w) => w.key === item.component)?.label ?? item.component;
+          return (
+            <div key={item.component} className="flex items-center gap-3">
+              <span className="w-36 truncate text-[11.5px] text-[var(--text-3)]">{label}</span>
+              <div className="flex-1">
+                <ProgressBar value={Math.max(0, item.oosImpact) * 100 + 50} tone={item.oosImpact > 0 ? 'mint' : 'coral'} />
+              </div>
+              <span className="mono w-24 text-right text-[11.5px] text-[var(--text-2)]">
+                impact {item.oosImpact > 0 ? '+' : ''}{item.oosImpact.toFixed(3)}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </Card>
+  );
+}
+
 function SuperHybridBacktest() {
   const [drawType, setDrawType] = useState<DrawType | 'both'>('both');
   const [startDate, setStartDate] = useState('');
@@ -230,6 +406,7 @@ function SuperHybridBacktest() {
   const [error, setError] = useState<string | null>(null);
 
   const config = useAsync(() => api.getSuperHybridConfig('lunchtime'), []);
+  const extendedConfig = useAsync(() => api.getSuperHybridExtendedConfig('lunchtime'), []);
 
   async function run() {
     setBusy(true);
@@ -271,8 +448,10 @@ function SuperHybridBacktest() {
 
       <div className="grid gap-4 lg:grid-cols-2">
         {config.data?.config ? <ConfigCard config={config.data.config} /> : <Card><Spinner /></Card>}
-        <LivePrediction />
+        {extendedConfig.data?.config ? <ExtendedConfigCard config={extendedConfig.data.config} /> : <Card><Spinner /></Card>}
       </div>
+
+      <LivePrediction />
 
       <Card>
         <PanelHeader
@@ -372,6 +551,8 @@ function SuperHybridBacktest() {
             <ExampleCard run={report.examples.teaToLunch} direction={directionLabel('lunchtime')} />
           </div>
 
+          <ChronologyCheck runs={report.runs} />
+
           <Card>
             <PanelHeader title="Component diagnostics" subtitle="Average weighted contribution over the predicted lines" />
             <div className="space-y-2 p-5">
@@ -404,26 +585,37 @@ function SuperHybridBacktest() {
                     <th>Hits</th>
                     <th>Random</th>
                     <th>Freq</th>
+                    <th>Chronology</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {[...report.runs].reverse().slice(0, 25).map((run) => (
-                    <tr key={`${run.target_session}-${run.target_date}`}>
-                      <td className="strong">
-                        {SESSION_LABEL[run.target_session].toUpperCase()} {run.target_date}
-                      </td>
-                      <td>
-                        {SESSION_LABEL[run.source_session].toUpperCase()} {run.source_date}
-                      </td>
-                      <td className="mono">{run.predicted.join(' ')}</td>
-                      <td className="mono">{run.actual.join(' ')}</td>
-                      <td>
-                        <Badge tone={run.mainHits >= 3 ? 'mint' : 'neutral'}>{run.mainHits}</Badge>
-                      </td>
-                      <td className="mono">{run.randomHits}</td>
-                      <td className="mono">{run.frequencyHits}</td>
-                    </tr>
-                  ))}
+                  {[...report.runs].reverse().slice(0, 25).map((run) => {
+                    const sourceTs = `${run.source_date}T${run.source_session === 'lunchtime' ? '12:30' : '17:49'}`;
+                    const targetTs = `${run.target_date}T${run.target_session === 'lunchtime' ? '12:30' : '17:49'}`;
+                    const chronValid = sourceTs < targetTs;
+                    return (
+                      <tr key={`${run.target_session}-${run.target_date}`}>
+                        <td className="strong">
+                          {SESSION_LABEL[run.target_session].toUpperCase()} {run.target_date}
+                        </td>
+                        <td>
+                          {SESSION_LABEL[run.source_session].toUpperCase()} {run.source_date}
+                        </td>
+                        <td className="mono">{run.predicted.join(' ')}</td>
+                        <td className="mono">{run.actual.join(' ')}</td>
+                        <td>
+                          <Badge tone={run.mainHits >= 3 ? 'mint' : 'neutral'}>{run.mainHits}</Badge>
+                        </td>
+                        <td className="mono">{run.randomHits}</td>
+                        <td className="mono">{run.frequencyHits}</td>
+                        <td>
+                          <Badge tone={chronValid ? 'mint' : 'coral'}>
+                            {chronValid ? '✓ valid' : '✗ invalid'}
+                          </Badge>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -431,6 +623,168 @@ function SuperHybridBacktest() {
         </div>
       ) : null}
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Ablation & walk-forward panel
+// ---------------------------------------------------------------------------
+
+function AblationPanel() {
+  const [drawType, setDrawType] = useState<DrawType | 'both'>('both');
+  const [busy, setBusy] = useState(false);
+  const [report, setReport] = useState<AblationReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function run() {
+    setBusy(true);
+    setError(null);
+    try {
+      const response = await api.runAblationBacktest({
+        drawType: drawType === 'both' ? null : drawType,
+        maxTests: 608,
+      });
+      setReport(response.report);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ablation backtest failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card>
+      <PanelHeader
+        title="Component ablation"
+        subtitle="Evaluate each component subset out-of-sample"
+        right={<BarChart3 size={16} className="text-[var(--text-3)]" />}
+      />
+      <div className="flex flex-wrap items-end gap-3 p-5">
+        <div className="flex flex-col gap-1.5 pb-1">
+          <span className="label">Target session</span>
+          <Tabs
+            items={[
+              { value: 'both', label: 'Both' },
+              { value: 'lunchtime', label: 'Lunchtime' },
+              { value: 'teatime', label: 'Teatime' },
+            ]}
+            value={drawType}
+            onChange={(value) => setDrawType(value as DrawType | 'both')}
+          />
+        </div>
+        <Button onClick={run} loading={busy}>
+          <Play size={15} /> Run ablation
+        </Button>
+      </div>
+      {error ? (
+        <div className="px-5 pb-4 text-[12.5px] text-[var(--coral)]">{error}</div>
+      ) : null}
+      {report ? <AblationCard report={report} /> : null}
+    </Card>
+  );
+}
+
+function WalkForwardPanel() {
+  const [drawType, setDrawType] = useState<DrawType | 'both'>('both');
+  const [busy, setBusy] = useState(false);
+  const [report, setReport] = useState<WalkForwardReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function run() {
+    setBusy(true);
+    setError(null);
+    try {
+      const response = await api.runWalkForwardValidation({
+        drawType: drawType === 'both' ? null : drawType,
+        maxTests: 608,
+      });
+      setReport(response.report);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Walk-forward validation failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card>
+      <PanelHeader
+        title="Walk-forward validation"
+        subtitle="TRAIN → OPTIMIZE → VALIDATE → FREEZE → OOS TEST"
+        right={<GitCompareArrows size={16} className="text-[var(--text-3)]" />}
+      />
+      <div className="flex flex-wrap items-end gap-3 p-5">
+        <div className="flex flex-col gap-1.5 pb-1">
+          <span className="label">Target session</span>
+          <Tabs
+            items={[
+              { value: 'both', label: 'Both' },
+              { value: 'lunchtime', label: 'Lunchtime' },
+              { value: 'teatime', label: 'Teatime' },
+            ]}
+            value={drawType}
+            onChange={(value) => setDrawType(value as DrawType | 'both')}
+          />
+        </div>
+        <Button onClick={run} loading={busy}>
+          <Play size={15} /> Run walk-forward
+        </Button>
+      </div>
+      {error ? (
+        <div className="px-5 pb-4 text-[12.5px] text-[var(--coral)]">{error}</div>
+      ) : null}
+      {report ? <WalkForwardCard report={report} /> : null}
+    </Card>
+  );
+}
+
+function DiagnosticsPanel() {
+  const [drawType, setDrawType] = useState<DrawType>('lunchtime');
+  const [busy, setBusy] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function run() {
+    setBusy(true);
+    setError(null);
+    try {
+      const response = await api.getSuperHybridDiagnostics({ drawType });
+      setDiagnostics(response.diagnostics);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Diagnostics failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card>
+      <PanelHeader
+        title="Component diagnostics"
+        subtitle="OOS impact from ablation testing"
+        right={<BarChart3 size={16} className="text-[var(--text-3)]" />}
+      />
+      <div className="flex flex-wrap items-end gap-3 p-5">
+        <div className="flex flex-col gap-1.5 pb-1">
+          <span className="label">Session</span>
+          <Tabs
+            items={[
+              { value: 'lunchtime', label: 'Lunchtime' },
+              { value: 'teatime', label: 'Teatime' },
+            ]}
+            value={drawType}
+            onChange={(value) => setDrawType(value as DrawType)}
+          />
+        </div>
+        <Button onClick={run} loading={busy}>
+          <Play size={15} /> Run diagnostics
+        </Button>
+      </div>
+      {error ? (
+        <div className="px-5 pb-4 text-[12.5px] text-[var(--coral)]">{error}</div>
+      ) : null}
+      {diagnostics ? <DiagnosticsCard diagnostics={diagnostics} /> : null}
+    </Card>
   );
 }
 
@@ -460,6 +814,13 @@ export default function AdminBacktesting() {
       </div>
 
       <SuperHybridBacktest />
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <AblationPanel />
+        <WalkForwardPanel />
+      </div>
+
+      <DiagnosticsPanel />
     </div>
   );
 }
@@ -482,4 +843,7 @@ interface SuperHybridSessionMetrics {
   edgeVsRandom: number;
   edgeVsFrequency: number;
   hitDistribution: { hits: number; lines: number; pct: number }[];
+  rate2Plus: number;
+  rate3Plus: number;
+  zeroHitRate: number;
 }

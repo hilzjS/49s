@@ -33,10 +33,20 @@ import {
   oppositeSession,
   sortChronological,
   toSessionDraws,
+  flipFlopStats,
+  computeFlipFlopStrength,
+  runSuperHybridBacktestAsync,
+  type Direction,
   type DrawType,
   type SessionDraw,
   type SuperHybridPrediction,
   type SuperHybridWeights,
+  type SuperHybridExtendedConfig,
+  type DEFAULT_EXTENDED_CONFIG,
+  type SuperHybridRun,
+  type AblationConfig,
+  type AblationReport,
+  type WalkForwardReport,
 } from "@workspace/db/schema";
 import { and, eq } from "drizzle-orm";
 import { getPredictionInfo, matchPredictionWithResult, type PredictionInfo } from "./prediction-service";
@@ -104,6 +114,72 @@ function parseWeights(description: string | null): SuperHybridWeights {
   }
 }
 
+/** Parses the extended config from the model-config description JSON. */
+function parseExtendedConfig(description: string | null): SuperHybridExtendedConfig {
+  if (!description) return {
+    weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+    directionWeights: {
+      LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+    },
+    flipFlopStrength: 1.0,
+    enableFlipFlop: true,
+    optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
+  };
+  try {
+    const parsed = JSON.parse(description) as {
+      weights?: Partial<SuperHybridWeights>;
+      directionWeights?: Partial<Record<Direction, Partial<SuperHybridWeights>>>;
+      flipFlopStrength?: number;
+      enableFlipFlop?: boolean;
+      optimizationScore?: { bonus2?: number; bonus3?: number; bonus4?: number; penalty0?: number };
+    };
+    const weights = { ...DEFAULT_SUPERHYBRID_WEIGHTS };
+    for (const key of SUPERHYBRID_WEIGHT_ORDER) {
+      const value = parsed.weights?.[key];
+      if (typeof value === "number" && Number.isFinite(value)) weights[key] = value;
+    }
+    const directionWeights: SuperHybridExtendedConfig["directionWeights"] = {
+      LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+    };
+    if (parsed.directionWeights) {
+      for (const dir of ["LUNCH_TO_TEA", "TEA_TO_LUNCH"] as Direction[]) {
+        const dw = parsed.directionWeights[dir];
+        if (dw) {
+          for (const key of SUPERHYBRID_WEIGHT_ORDER) {
+            const value = dw[key];
+            if (typeof value === "number" && Number.isFinite(value)) directionWeights[dir][key] = value;
+          }
+        }
+      }
+    }
+    const flipFlopStrength =
+      typeof parsed.flipFlopStrength === "number" && Number.isFinite(parsed.flipFlopStrength)
+        ? Math.max(0, Math.min(1, parsed.flipFlopStrength))
+        : 1.0;
+    const enableFlipFlop = parsed.enableFlipFlop !== false;
+    const optimizationScore = {
+      bonus2: typeof parsed.optimizationScore?.bonus2 === "number" ? parsed.optimizationScore.bonus2 : 0.5,
+      bonus3: typeof parsed.optimizationScore?.bonus3 === "number" ? parsed.optimizationScore.bonus3 : 1.0,
+      bonus4: typeof parsed.optimizationScore?.bonus4 === "number" ? parsed.optimizationScore.bonus4 : 2.0,
+      penalty0: typeof parsed.optimizationScore?.penalty0 === "number" ? parsed.optimizationScore.penalty0 : 0.3,
+    };
+    return { weights, directionWeights, flipFlopStrength, enableFlipFlop, optimizationScore };
+  } catch {
+    return {
+      weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+      directionWeights: {
+        LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+        TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      },
+      flipFlopStrength: 1.0,
+      enableFlipFlop: true,
+      optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
+    };
+  }
+}
+
 async function readRow(drawType: DrawType) {
   const rows = await db
     .select()
@@ -163,6 +239,53 @@ export async function getSuperHybridConfig(drawType: DrawType): Promise<SuperHyb
 }
 
 /**
+ * Returns the extended SuperHybrid config for a session, including
+ * direction-specific weights, conditional flip-flop, and optimization
+ * coefficients. Creates the config row on first use if absent.
+ */
+export async function getSuperHybridExtendedConfig(drawType: DrawType): Promise<SuperHybridExtendedConfig> {
+  let row = await readRow(drawType);
+
+  if (!row) {
+    try {
+      const [created] = await db
+        .insert(uk49sModelConfigs)
+        .values({
+          drawType,
+          version: SUPERHYBRID_VERSION,
+          status: "archived",
+          strategy: SUPERHYBRID_STRATEGY,
+          poolSize: 4,
+          ...weightsToColumns(DEFAULT_SUPERHYBRID_WEIGHTS),
+          lookbackWindow: 90,
+          enforceDiversity: true,
+          description: JSON.stringify({
+            engine: SUPERHYBRID_STRATEGY,
+            version: SUPERHYBRID_VERSION,
+            weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+            directionWeights: {
+              LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+              TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+            },
+            flipFlopStrength: 1.0,
+            enableFlipFlop: true,
+            optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
+            note: "Extended SuperHybrid config with direction-specific weights and conditional flip-flop.",
+          }),
+        })
+        .returning();
+      row = created;
+      logger.info({ drawType, modelConfigId: created.id }, "Created extended SuperHybrid model config");
+    } catch (error) {
+      logger.warn({ error, drawType }, "Extended SuperHybrid config insert raced; re-reading");
+      row = await readRow(drawType);
+    }
+  }
+
+  return parseExtendedConfig(row?.description ?? null);
+}
+
+/**
  * The single live flip-flop prediction. The chronologically latest actual draw
  * is resolved from the database first; its session determines the opposite
  * target session and the next valid target date. The requested target is never
@@ -184,12 +307,17 @@ export async function getSuperHybridNextPrediction(): Promise<
   // Only draws strictly before the target are eligible, exactly like the backtest.
   const before = allAsc.filter((draw) => `${draw.draw_date}T${draw.draw_time}` < targetKey);
 
-  const config = await getSuperHybridConfig(targetType);
+  const extendedConfig = await getSuperHybridExtendedConfig(targetType);
+  const directionWeights = extendedConfig.directionWeights;
+  const direction = targetType === "teatime" ? "LUNCH_TO_TEA" : "TEA_TO_LUNCH";
+  const weights = directionWeights[direction];
+
   const prediction = buildSuperHybridPrediction({
     before,
     targetType,
     targetDate,
-    weights: config.weights,
+    weights,
+    extendedConfig,
   });
 
   if (!prediction) {
@@ -212,8 +340,8 @@ export async function getSuperHybridNextPrediction(): Promise<
       bonus_numbers: prediction.bonus_numbers,
       confidence: prediction.confidence,
       contributions: prediction.contributions,
-      version: config.version,
-      modelConfigId: config.id,
+      version: SUPERHYBRID_VERSION,
+      modelConfigId: null,
       sourceLabel: `Predicting ${SESSION_LABEL[targetType]} — Source: ${SESSION_LABEL[prediction.source.drawType]} ${prediction.source.draw_date}`,
       cycle: {
         sourceSession: source.drawType,
@@ -331,8 +459,11 @@ export async function generateFlipFlopPrediction(): Promise<FlipFlopOutcome> {
     .where(and(eq(uk49sPredictions.predictionDate, targetDate), eq(uk49sPredictions.drawType, targetType)))
     .limit(1);
 
-  const config = await getSuperHybridConfig(targetType);
-  const prediction = buildSuperHybridPrediction({ before, targetType, targetDate, weights: config.weights });
+  const extendedConfig = await getSuperHybridExtendedConfig(targetType);
+  const direction = targetType === "teatime" ? "LUNCH_TO_TEA" : "TEA_TO_LUNCH";
+  const weights = extendedConfig.directionWeights[direction];
+
+  const prediction = buildSuperHybridPrediction({ before, targetType, targetDate, weights, extendedConfig });
   if (!prediction) {
     return {
       ...base,
@@ -351,14 +482,20 @@ export async function generateFlipFlopPrediction(): Promise<FlipFlopOutcome> {
     predictedMain3: prediction.numbers[2],
     predictedMain4: prediction.numbers[3],
     predictedBooster: prediction.bonus_numbers[0],
-    modelConfigId: config.id,
+    modelConfigId: null,
     trainingCutoff: source.draw_date,
     componentScores: JSON.stringify({
       strategy: SUPERHYBRID_STRATEGY,
-      version: config.version,
+      version: SUPERHYBRID_VERSION,
       source: sourceRef,
-      weights: config.weights,
+      weights,
       confidence: prediction.confidence,
+      extendedConfig: {
+        directionWeights: extendedConfig.directionWeights,
+        flipFlopStrength: extendedConfig.flipFlopStrength,
+        enableFlipFlop: extendedConfig.enableFlipFlop,
+        optimizationScore: extendedConfig.optimizationScore,
+      },
     }),
     overallScore: prediction.confidence,
     status: "pending" as const,
@@ -408,4 +545,45 @@ export async function generateFlipFlopPrediction(): Promise<FlipFlopOutcome> {
     prediction: await getPredictionInfo(stored.id),
     removedPremature,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Ablation backtest
+// ---------------------------------------------------------------------------
+
+/**
+ * Runs a component ablation backtest: evaluates the same OOS period with
+ * different component subsets to measure each component's true out-of-sample
+ * impact. Uses exactly the same chronological OOS rules as the main backtest.
+ */
+export async function runAblationBacktest(
+  draws: Uk49sDraw[],
+  options: { weights?: SuperHybridWeights; only?: DrawType | null; startDate?: string; endDate?: string; maxTests?: number } = {},
+): Promise<AblationReport> {
+  const { runComponentAblation } = await import("@workspace/db/schema");
+  return runComponentAblation(draws, options);
+}
+
+// ---------------------------------------------------------------------------
+// Walk-forward validation
+// ---------------------------------------------------------------------------
+
+/**
+ * Walk-forward validation: TRAIN → OPTIMIZE → VALIDATE → FREEZE → OOS TEST.
+ *
+ * Splits the chronological data into phases:
+ *   - TRAIN: first 40% of data (used for initial weight estimation)
+ *   - OPTIMIZE: next 20% (weights tuned on this window)
+ *   - VALIDATE: next 20% (validation of tuned weights)
+ *   - FREEZE: config frozen after validation
+ *   - OOS_TEST: final 20% (true out-of-sample test with frozen config)
+ *
+ * Every historical prediction only uses data available before its target draw.
+ */
+export async function runWalkForwardValidation(
+  draws: Uk49sDraw[],
+  options: { weights?: SuperHybridWeights; only?: DrawType | null; startDate?: string; endDate?: string; maxTests?: number; extendedConfig?: SuperHybridExtendedConfig } = {},
+): Promise<WalkForwardReport> {
+  const { runWalkForwardValidation: runWFV } = await import("@workspace/db/schema");
+  return runWFV(draws, options);
 }

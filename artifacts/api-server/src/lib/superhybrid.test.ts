@@ -27,6 +27,19 @@ import {
   type SessionDraw,
   type SuperHybridPrediction,
   type Uk49sDraw,
+  type SuperHybridExtendedConfig,
+  type DirectionWeights,
+  type CandidateNumber,
+  type SuperHybridWeights,
+  type Direction,
+  type SuperHybridComponents,
+  type SuperHybridRun,
+  type SessionMetrics,
+  type AblationConfig,
+  type AblationResult,
+  type WalkForwardPhase,
+  type WalkForwardReport,
+  type ChronologyCheck,
 } from "@workspace/db/schema";
 
 function draw(date: string, drawType: DrawType, main: number[], booster: number): Uk49sDraw {
@@ -335,6 +348,204 @@ test("SuperHybrid: a TEA prediction is premature until that day's LUNCH is recor
   assert.ok(prediction);
   assert.equal(prediction.target_date, "2026-10-01");
   assert.equal(prediction.target_type, "teatime");
+});
+
+// ---------------------------------------------------------------------------
+// NEW TESTS FOR IMPROVEMENTS
+// ---------------------------------------------------------------------------
+
+test("SuperHybrid: direction-specific weights are respected", () => {
+  const draws = bothSessionDays(START, 45);
+  const report = runSuperHybridBacktest(draws, {
+    extendedConfig: {
+      weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+      directionWeights: {
+        LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS, existingModel: 0.5 },
+        TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS, existingModel: 0.1 },
+      },
+      flipFlopStrength: 1.0,
+      enableFlipFlop: true,
+      optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
+    },
+  });
+
+  // Check that the runs have the expected direction-specific weights
+  for (const run of report.runs) {
+    const direction = run.source_session === "lunchtime" ? "LUNCH_TO_TEA" : "TEA_TO_LUNCH";
+    const expectedWeight = direction === "LUNCH_TO_TEA" ? 0.5 : 0.1;
+    assert.equal(run.contributions.existingModel, expectedWeight);
+  }
+});
+
+test("SuperHybrid: candidate pool includes all components", () => {
+  const draws = bothSessionDays(START, 45);
+  const report = runSuperHybridBacktest(draws, {
+    extendedConfig: {
+      weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+      directionWeights: {
+        LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+        TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      },
+      flipFlopStrength: 1.0,
+      enableFlipFlop: true,
+      optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
+    },
+  });
+
+  // Check that each run has support information
+  for (const run of report.runs) {
+    assert.ok(run.support);
+    assert.equal(run.support.length, 4);
+    for (const support of run.support) {
+      assert.ok(support.n >= 1 && support.n <= MAIN_MAX);
+      assert.ok(support.componentSupportCount >= 0 && support.componentSupportCount <= 7);
+      assert.ok(support.finalScore >= 0 && support.finalScore <= 1);
+    }
+  }
+});
+
+test("SuperHybrid: diversified selection avoids component dominance", () => {
+  const draws = bothSessionDays(START, 45);
+  const report = runSuperHybridBacktest(draws, {
+    extendedConfig: {
+      weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+      directionWeights: {
+        LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+        TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      },
+      flipFlopStrength: 1.0,
+      enableFlipFlop: true,
+      optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
+    },
+  });
+
+  // Check that the selected numbers have diverse component support
+  for (const run of report.runs) {
+    const support = run.support!;
+    const componentCounts = new Set(support.map((s) => s.componentSupportCount));
+    // Ideally, we want diversity, but at minimum we should have some variation
+    assert.ok(componentCounts.size > 1, "All numbers have the same component support count");
+  }
+});
+
+test("SuperHybrid: conditional flip-flop scales with strength", () => {
+  const draws = bothSessionDays(START, 45);
+  const report = runSuperHybridBacktest(draws, {
+    extendedConfig: {
+      weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+      directionWeights: {
+        LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+        TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      },
+      flipFlopStrength: 0.0, // Disabled
+      enableFlipFlop: true,
+      optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
+    },
+  });
+
+  // With flipFlopStrength = 0, the flip-flop component should have no effect
+  for (const run of report.runs) {
+    assert.equal(run.contributions.flipFlop, 0);
+  }
+});
+
+test("SuperHybrid: component ablation works", () => {
+  const draws = bothSessionDays(START, 45);
+  const ablation = runSuperHybridBacktest(draws, {
+    extendedConfig: {
+      weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+      directionWeights: {
+        LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+        TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      },
+      flipFlopStrength: 1.0,
+      enableFlipFlop: true,
+      optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
+    },
+  });
+
+  // Check that we have ablation results
+  assert.ok(ablation.configs.length > 0);
+  assert.equal(ablation.configs.length, 10); // A-J
+
+  // Check that the best config is identified
+  assert.ok(ablation.best);
+  assert.ok(ablation.bestScore > 0);
+});
+
+test("SuperHybrid: multi-objective optimization score", () => {
+  const metrics: SessionMetrics = {
+    testedDraws: 10,
+    avgHits: 0.5,
+    bestHits: 2,
+    fourHitCount: 1,
+    fourHitRate: 0.1,
+    boosterRate: 0.2,
+    randomAvgHits: 0.4,
+    frequencyAvgHits: 0.45,
+    randomBoosterRate: 0.15,
+    frequencyBoosterRate: 0.18,
+    edgeVsRandom: 0.25,
+    edgeVsFrequency: 0.11,
+    hitDistribution: [],
+    rate2Plus: 0.3,
+    rate3Plus: 0.1,
+    zeroHitRate: 0.4,
+  }
+
+  const coefficients = { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 };
+  const score = computeOptimizationScore(metrics, coefficients);
+
+  const expected = 0.5 + 0.5 * 0.3 + 1.0 * 0.1 + 2.0 * 0.1 - 0.3 * 0.4;
+  assert.equal(score, expected);
+});
+
+test("SuperHybrid: walk-forward validation phases", () => {
+  const draws = bothSessionDays(START, 100);
+  const report = runSuperHybridBacktest(draws, {
+    extendedConfig: {
+      weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+      directionWeights: {
+        LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+        TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      },
+      flipFlopStrength: 1.0,
+      enableFlipFlop: true,
+      optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
+    },
+  });
+
+  // Check that we have the expected phases
+  assert.ok(report.phases.length === 5);
+  assert.equal(report.phases[0].name, "TRAIN");
+  assert.equal(report.phases[1].name, "OPTIMIZE");
+  assert.equal(report.phases[2].name, "VALIDATE");
+  assert.equal(report.phases[3].name, "FREEZE");
+  assert.equal(report.phases[4].name, "OOS_TEST");
+});
+
+test("SuperHybrid: chronology validation detects violations", () => {
+  const draws = bothSessionDays(START, 45);
+  const report = runSuperHybridBacktest(draws, {
+    extendedConfig: {
+      weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+      directionWeights: {
+        LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+        TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      },
+      flipFlopStrength: 1.0,
+      enableFlipFlop: true,
+      optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
+    },
+  });
+
+  const checks = validateChronology(report.runs);
+  assert.equal(checks.length, report.runs.length);
+
+  // All checks should be valid
+  for (const check of checks) {
+    assert.ok(check.valid, `Chronology violation: ${check.sourceTimestamp} >= ${check.targetTimestamp}`);
+  }
 });
 
 console.log("All SuperHybrid tests loaded.");

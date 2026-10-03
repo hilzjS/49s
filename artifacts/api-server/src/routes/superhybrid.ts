@@ -18,10 +18,15 @@ import {
   runSuperHybridBacktestAsync,
   type DrawType,
   type SuperHybridWeights,
+  type SuperHybridExtendedConfig,
+  type SuperHybridRun,
+  type AblationConfig,
+  type AblationReport,
+  type WalkForwardReport,
 } from "@workspace/db/schema";
 import { logger } from "../lib/logger";
 import { requireAdmin } from "../lib/admin-auth";
-import { getSuperHybridConfig, getSuperHybridNextPrediction } from "../lib/superhybrid-service";
+import { getSuperHybridConfig, getSuperHybridNextPrediction, runAblationBacktest, runWalkForwardValidation } from "../lib/superhybrid-service";
 
 const router: IRouter = Router();
 
@@ -218,6 +223,119 @@ router.post("/backtest/history/:drawType", requireAdmin, async (req: Request, re
   } catch (error) {
     logger.error({ error, drawType }, "Failed to get SuperHybrid backtest history");
     res.status(500).json({ success: false, error: "Failed to get SuperHybrid backtest history" });
+  }
+});
+
+// Admin-only: run component ablation backtest
+router.post("/ablation", requireAdmin, async (req: Request, res: Response) => {
+  const drawType = req.body?.drawType == null ? null : parseDrawType(req.body.drawType);
+  if (req.body?.drawType != null && !drawType) {
+    res.status(400).json({ error: "drawType must be 'lunchtime', 'teatime' or omitted" });
+    return;
+  }
+
+  const startDate = typeof req.body?.startDate === "string" ? req.body.startDate : undefined;
+  const endDate = typeof req.body?.endDate === "string" ? req.body.endDate : undefined;
+  const maxTests = Number(req.body?.maxTests) > 0 ? Math.min(Number(req.body.maxTests), 2000) : undefined;
+
+  try {
+    const draws = await db.select().from(uk49sDraws);
+    if (draws.length === 0) {
+      res.status(400).json({ error: "No draws are recorded yet." });
+      return;
+    }
+
+    const report = await runAblationBacktest(draws, {
+      weights: resolveWeights(req.body?.weights),
+      only: drawType,
+      startDate,
+      endDate,
+      maxTests,
+    });
+
+    res.json({ success: true, report });
+  } catch (error) {
+    logger.error({ error }, "SuperHybrid ablation backtest failed");
+    res.status(500).json({ success: false, error: "SuperHybrid ablation backtest failed" });
+  }
+});
+
+// Admin-only: run walk-forward validation
+router.post("/walk-forward", requireAdmin, async (req: Request, res: Response) => {
+  const drawType = req.body?.drawType == null ? null : parseDrawType(req.body.drawType);
+  if (req.body?.drawType != null && !drawType) {
+    res.status(400).json({ error: "drawType must be 'lunchtime', 'teatime' or omitted" });
+    return;
+  }
+
+  const startDate = typeof req.body?.startDate === "string" ? req.body.startDate : undefined;
+  const endDate = typeof req.body?.endDate === "string" ? req.body.endDate : undefined;
+  const maxTests = Number(req.body?.maxTests) > 0 ? Math.min(Number(req.body.maxTests), 2000) : undefined;
+
+  try {
+    const draws = await db.select().from(uk49sDraws);
+    if (draws.length === 0) {
+      res.status(400).json({ error: "No draws are recorded yet." });
+      return;
+    }
+
+    const extendedConfig = await getSuperHybridExtendedConfig(drawType ?? "lunchtime");
+    const report = await runWalkForwardValidation(draws, {
+      weights: resolveWeights(req.body?.weights),
+      only: drawType,
+      startDate,
+      endDate,
+      maxTests,
+      extendedConfig,
+    });
+
+    res.json({ success: true, report });
+  } catch (error) {
+    logger.error({ error }, "SuperHybrid walk-forward validation failed");
+    res.status(500).json({ success: false, error: "SuperHybrid walk-forward validation failed" });
+  }
+});
+
+// Admin-only: get component diagnostics (OOS impact from ablation)
+router.post("/diagnostics", requireAdmin, async (req: Request, res: Response) => {
+  const drawType = req.body?.drawType == null ? null : parseDrawType(req.body.drawType);
+  if (req.body?.drawType != null && !drawType) {
+    res.status(400).json({ error: "drawType must be 'lunchtime' or 'teatime' or omitted" });
+    return;
+  }
+
+  try {
+    const draws = await db.select().from(uk49sDraws);
+    if (draws.length === 0) {
+      res.status(400).json({ error: "No draws are recorded yet." });
+      return;
+    }
+
+    const ablation = await runAblationBacktest(draws, { only: drawType, maxTests: 608 });
+
+    // Build component effectiveness from ablation results
+    const componentImpact = SUPERHYBRID_WEIGHT_ORDER.map((component) => {
+      const configsWithComponent = ablation.configs.filter((c) => c.enabled.includes(component));
+      const configsWithoutComponent = ablation.configs.filter((c) => !c.enabled.includes(component));
+
+      const avgWith = configsWithComponent.length
+        ? configsWithComponent.reduce((sum, c) => sum + c.metrics.avgHits, 0) / configsWithComponent.length
+        : 0;
+      const avgWithout = configsWithoutComponent.length
+        ? configsWithoutComponent.reduce((sum, c) => sum + c.metrics.avgHits, 0) / configsWithoutComponent.length
+        : 0;
+
+      return {
+        component,
+        avgContribution: Math.round(avgWith * 1000) / 1000,
+        oosImpact: Math.round((avgWith - avgWithout) * 1000) / 1000,
+      };
+    });
+
+    res.json({ success: true, diagnostics: { componentImpact, ablation } });
+  } catch (error) {
+    logger.error({ error }, "SuperHybrid diagnostics failed");
+    res.status(500).json({ success: false, error: "SuperHybrid diagnostics failed" });
   }
 });
 
