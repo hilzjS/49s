@@ -17,6 +17,7 @@ import {
   Users,
   Download,
   X,
+  Wallet as WalletIcon,
 } from 'lucide-react';
 import { useAuth } from '@/lib/auth';
 import { Badge } from '@/components/ui';
@@ -34,6 +35,7 @@ const userNav: NavItem[] = [
   { path: '/app/analytics', label: 'Analytics', icon: BarChart3 },
   { path: '/app/history', label: 'History', icon: History },
   { path: '/app/plans', label: 'Plans', icon: CreditCard },
+  { path: '/app/wallet', label: 'Wallet', icon: WalletIcon },
 ];
 
 const adminNav: NavItem[] = [
@@ -51,6 +53,7 @@ const mobileNav: NavItem[] = [
   { path: '/app/results', label: 'Results', icon: ListChecks },
   { path: '/app/analytics', label: 'Analytics', icon: BarChart3 },
   { path: '/app/plans', label: 'Plans', icon: CreditCard },
+  { path: '/app/wallet', label: 'Wallet', icon: WalletIcon },
 ];
 
 function isActive(location: string, path: string): boolean {
@@ -212,6 +215,14 @@ export function AppShell({ children }: { children: ReactNode }) {
                     >
                       <CreditCard size={16} />
                       Subscription
+                    </Link>
+                    <Link
+                      href="/app/wallet"
+                      className="nav-link"
+                      onClick={() => setMenu(false)}
+                    >
+                      <WalletIcon size={16} />
+                      Wallet
                     </Link>
                     {isAdmin ? (
                       <Link href="/admin/settings" className="nav-link" onClick={() => setMenu(false)}>

@@ -13,6 +13,7 @@ import Analytics from '@/pages/app/Analytics';
 import History from '@/pages/app/History';
 import Plans from '@/pages/app/Plans';
 import Subscription from '@/pages/app/Subscription';
+import Wallet from '@/pages/app/Wallet';
 import AdminOverview from '@/pages/admin/Overview';
 import AdminScraper from '@/pages/admin/Scraper';
 import AdminBacktesting from '@/pages/admin/Backtesting';
@@ -39,6 +40,7 @@ function Router() {
         <Route path="/app/history">{() => <UserShell><History /></UserShell>}</Route>
         <Route path="/app/plans">{() => <UserShell><Plans /></UserShell>}</Route>
         <Route path="/app/subscription">{() => <UserShell><Subscription /></UserShell>}</Route>
+        <Route path="/app/wallet">{() => <UserShell><Wallet /></UserShell>}</Route>
 
         <Route path="/admin">{() => <AdminShell><AdminOverview /></AdminShell>}</Route>
         <Route path="/admin/scraper">{() => <AdminShell><AdminScraper /></AdminShell>}</Route>
