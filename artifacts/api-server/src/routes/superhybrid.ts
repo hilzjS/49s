@@ -295,6 +295,7 @@ router.post("/walk-forward", requireAdmin, async (req: Request, res: Response) =
   const startDate = typeof req.body?.startDate === "string" ? req.body.startDate : undefined;
   const endDate = typeof req.body?.endDate === "string" ? req.body.endDate : undefined;
   const maxTests = Number(req.body?.maxTests) > 0 ? Math.min(Number(req.body.maxTests), 2000) : undefined;
+  const walkForwardWindow = Number(req.body?.walkForwardWindow) > 0 ? Math.min(Number(req.body.walkForwardWindow), 2000) : undefined;
 
   try {
     const draws = await db.select().from(uk49sDraws);
@@ -310,6 +311,7 @@ router.post("/walk-forward", requireAdmin, async (req: Request, res: Response) =
       startDate,
       endDate,
       maxTests,
+      walkForwardWindow,
       extendedConfig,
     });
 
@@ -379,10 +381,12 @@ router.get(
       const extendedConfig = await getSuperHybridExtendedConfig("lunchtime");
       
       // Run walk-forward validation with 608 max tests (matching baseline)
-      const report = await runWalkForwardValidationService(draws, {
-        extendedConfig,
-        maxTests: 608,
-      });
+            // and default walkForwardWindow of 240 draws
+            const report = await runWalkForwardValidationService(draws, {
+              extendedConfig,
+              maxTests: 608,
+              walkForwardWindow: 240,
+            });
 
       // Extract key metrics for acceptance test
       const oosMetrics = report.oosMetrics;
@@ -436,15 +440,17 @@ router.get(
           totalTests: report.runs.length,
         },
         // Configuration provenance for reproducibility
-        configuration: {
-          frozenWeights: report.frozenConfig.weights,
-          directionWeights: report.frozenConfig.directionWeights,
-          flipFlopStrength: report.frozenConfig.flipFlopStrength,
-          enableFlipFlop: report.frozenConfig.enableFlipFlop,
-          optimizationObjective: report.frozenConfig.optimizationScore,
-          validationScore: report.validationScore,
-          isFrozen: report.phases.find(p => p.name === "FREEZE")?.isFreeze ?? false,
-        },
+                configuration: {
+                  frozenWeights: report.frozenConfig.weights,
+                  directionWeights: report.frozenConfig.directionWeights,
+                  flipFlopStrength: report.frozenConfig.flipFlopStrength,
+                  enableFlipFlop: report.frozenConfig.enableFlipFlop,
+                  optimizationObjective: report.frozenConfig.optimizationScore,
+                  validationScore: report.validationScore,
+                  isFrozen: report.phases.find(p => p.name === "FREEZE")?.isFreeze ?? false,
+                },
+                // Walk-forward window used
+                walkForwardWindow: 240,
         // Full report for debugging
         fullReport: {
           strategy: report.strategy,

@@ -599,7 +599,7 @@ export async function runAblationBacktest(
  */
 export async function runWalkForwardValidation(
   draws: Uk49sDraw[],
-  options: { weights?: SuperHybridWeights; only?: DrawType | null; startDate?: string; endDate?: string; maxTests?: number; extendedConfig?: SuperHybridExtendedConfig } = {},
+  options: { weights?: SuperHybridWeights; only?: DrawType | null; startDate?: string; endDate?: string; maxTests?: number; walkForwardWindow?: number; extendedConfig?: SuperHybridExtendedConfig } = {},
 ): Promise<WalkForwardReport> {
   const { runWalkForwardValidation: runWFV } = await import("@workspace/db/schema");
   return runWFV(draws, options);

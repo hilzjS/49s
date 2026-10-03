@@ -330,12 +330,12 @@ function AblationCard({ report }: { report: AblationReport }) {
   );
 }
 
-function WalkForwardCard({ report }: { report: WalkForwardReport }) {
+function WalkForwardCard({ report, walkForwardWindow }: { report: WalkForwardReport; walkForwardWindow?: number }) {
   return (
     <Card>
       <PanelHeader
         title="Walk-forward validation"
-        subtitle="TRAIN → OPTIMIZE → VALIDATE → FREEZE → OOS TEST"
+        subtitle={`TRAIN → OPTIMIZE → VALIDATE → FREEZE → OOS TEST${walkForwardWindow ? ` · OOS window: ${walkForwardWindow} draws` : ''}`}
         right={<GitCompareArrows size={16} className="text-[var(--text-3)]" />}
       />
       <div className="space-y-2 p-5">
@@ -677,6 +677,7 @@ function AblationPanel() {
 
 function WalkForwardPanel() {
   const [drawType, setDrawType] = useState<DrawType | 'both'>('both');
+  const [walkForwardWindow, setWalkForwardWindow] = useState<number>(240);
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState<WalkForwardReport | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -688,6 +689,7 @@ function WalkForwardPanel() {
       const response = await api.runWalkForwardValidation({
         drawType: drawType === 'both' ? null : drawType,
         maxTests: 608,
+        walkForwardWindow,
       });
       setReport(response.report);
     } catch (err) {
@@ -717,6 +719,20 @@ function WalkForwardPanel() {
             onChange={(value) => setDrawType(value as DrawType | 'both')}
           />
         </div>
+        <div className="flex flex-col gap-1.5 pb-1">
+          <span className="label">Walk-forward window</span>
+          <select
+            value={walkForwardWindow}
+            onChange={(e) => setWalkForwardWindow(Number(e.target.value))}
+            className="rounded-md border border-[var(--line)] bg-[var(--bg-2)] px-3 py-2 text-[13px] text-[var(--text)] outline-none focus:border-[var(--accent)]"
+          >
+            <option value={120}>120 draws (~2 months)</option>
+            <option value={180}>180 draws (~3 months)</option>
+            <option value={240}>240 draws (~4 months)</option>
+            <option value={360}>360 draws (~6 months)</option>
+            <option value={608}>608 draws (~10 months)</option>
+          </select>
+        </div>
         <Button onClick={run} loading={busy}>
           <Play size={15} /> Run walk-forward
         </Button>
@@ -724,7 +740,7 @@ function WalkForwardPanel() {
       {error ? (
         <div className="px-5 pb-4 text-[12.5px] text-[var(--coral)]">{error}</div>
       ) : null}
-      {report ? <WalkForwardCard report={report} /> : null}
+      {report ? <WalkForwardCard report={report} walkForwardWindow={walkForwardWindow} /> : null}
     </Card>
   );
 }

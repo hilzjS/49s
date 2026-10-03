@@ -388,6 +388,7 @@ export const api = {
     startDate?: string;
     endDate?: string;
     maxTests?: number;
+    walkForwardWindow?: number;
     weights?: Partial<SuperHybridWeights>;
   }) =>
     adminPost<{ success: boolean; report: WalkForwardReport }>('/api/superhybrid/walk-forward', body),

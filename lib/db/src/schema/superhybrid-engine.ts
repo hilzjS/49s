@@ -1433,7 +1433,7 @@ export interface WalkForwardReport {
  */
 export async function runWalkForwardValidation(
   draws: Uk49sDraw[],
-  options: SuperHybridBacktestOptions = {},
+  options: SuperHybridBacktestOptions & { walkForwardWindow?: number } = {},
 ): Promise<WalkForwardReport> {
   const allAsc = sortChronological(toSessionDraws(draws));
   const total = allAsc.length;
@@ -1441,10 +1441,14 @@ export async function runWalkForwardValidation(
     throw new Error(`Not enough draws for walk-forward validation (need at least ${MIN_TRAIN * 5}, have ${total}).`);
   }
 
-  // Split into 4 windows: 40% train, 20% optimize, 20% validate, 20% OOS.
-  const trainEnd = Math.floor(total * 0.4);
-  const optimizeEnd = Math.floor(total * 0.6);
-  const validateEnd = Math.floor(total * 0.8);
+  // OOS test uses exactly walkForwardWindow draws from the end.
+  // The remaining data is split into TRAIN (40%), OPTIMIZE (20%), VALIDATE (40%).
+  const walkForwardWindow = options.walkForwardWindow ?? 240;
+  const oosStart = Math.max(0, total - walkForwardWindow);
+  const remaining = oosStart;
+  const trainEnd = Math.floor(remaining * 0.4);
+  const optimizeEnd = Math.floor(remaining * 0.6);
+  const validateEnd = remaining;
 
   const windowDates = (slice: SessionDraw[]) => ({
     startDate: slice[0]?.draw_date,
@@ -1505,31 +1509,31 @@ export async function runWalkForwardValidation(
     isFreeze: true,
   });
 
-  const oosSlice = allAsc.slice(validateEnd);
-    const oosReport = await runWindow(oosSlice, frozenConfig);
-    const oosOptimizationScore = Math.round(computeOptimizationScore(oosReport.overall, optScore) * 1000) / 1000;
-    phases.push({
-      name: "OOS_TEST",
-      ...windowDates(oosSlice),
-      testedDraws: oosReport.testedDraws,
-      metrics: oosReport.overall,
-      optimizationScore: oosOptimizationScore,
-    });
-  
-    // Run chronology and future-data-leak assertions on the OOS runs
-    const chronologyViolations = countChronologyViolations(oosReport.runs);
-    const futureDataLeaks = countFutureDataLeaks(oosReport.runs, allAsc);
-  
-    return {
-      phases,
-      frozenConfig,
-      oosMetrics: oosReport.overall,
-      oosOptimizationScore,
-      validationScore: freezeOptimizationScore,
-      chronologyViolations,
-      futureDataLeaks,
-    };
-  }
+  const oosSlice = allAsc.slice(oosStart);
+  const oosReport = await runWindow(oosSlice, frozenConfig);
+  const oosOptimizationScore = Math.round(computeOptimizationScore(oosReport.overall, optScore) * 1000) / 1000;
+  phases.push({
+    name: "OOS_TEST",
+    ...windowDates(oosSlice),
+    testedDraws: oosReport.testedDraws,
+    metrics: oosReport.overall,
+    optimizationScore: oosOptimizationScore,
+  });
+
+  // Run chronology and future-data-leak assertions on the OOS runs
+  const chronologyViolations = countChronologyViolations(oosReport.runs);
+  const futureDataLeaks = countFutureDataLeaks(oosReport.runs, allAsc);
+
+  return {
+    phases,
+    frozenConfig,
+    oosMetrics: oosReport.overall,
+    oosOptimizationScore,
+    validationScore: freezeOptimizationScore,
+    chronologyViolations,
+    futureDataLeaks,
+  };
+}
   
   /**
    * Deep-copies a SuperHybridExtendedConfig so the frozen config is isolated from
