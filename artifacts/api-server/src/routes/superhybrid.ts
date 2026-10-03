@@ -20,6 +20,7 @@ import {
   runWalkForwardValidation,
   validateChronology,
   countChronologyViolations,
+  countFutureDataLeaks,
   type DrawType,
   type SuperHybridWeights,
 } from "@workspace/db/schema";
@@ -409,6 +410,9 @@ router.get(
           rate2Plus: oosMetrics.rate2Plus,
           rate3Plus: oosMetrics.rate3Plus,
           zeroHitRate: oosMetrics.zeroHitRate,
+          // Multi-objective optimization score
+          optimizationScore: report.oosOptimizationScore,
+          // Session breakdown
           lunchToTea: {
             avgHits: lunchMetrics.avgHits,
             fourHitRate: lunchMetrics.fourHitRate,
@@ -425,11 +429,23 @@ router.get(
             rate3Plus: teaMetrics.rate3Plus,
             zeroHitRate: teaMetrics.zeroHitRate,
           },
-          chronologyValid: violationCount === 0,
-          chronologyViolations: violationCount,
+          // Chronology and data integrity
+          chronologyValid: report.chronologyViolations === 0,
+          chronologyViolations: report.chronologyViolations,
+          futureDataLeaks: report.futureDataLeaks,
           totalTests: report.runs.length,
         },
-        // Include full report for debugging
+        // Configuration provenance for reproducibility
+        configuration: {
+          frozenWeights: report.frozenConfig.weights,
+          directionWeights: report.frozenConfig.directionWeights,
+          flipFlopStrength: report.frozenConfig.flipFlopStrength,
+          enableFlipFlop: report.frozenConfig.enableFlipFlop,
+          optimizationObjective: report.frozenConfig.optimizationScore,
+          validationScore: report.validationScore,
+          isFrozen: report.phases.find(p => p.name === "FREEZE")?.isFreeze ?? false,
+        },
+        // Full report for debugging
         fullReport: {
           strategy: report.strategy,
           version: report.version,
@@ -440,6 +456,7 @@ router.get(
             endDate: p.endDate,
             testedDraws: p.testedDraws,
             optimizationScore: p.optimizationScore,
+            isFreeze: p.isFreeze,
             metrics: {
               avgHits: p.metrics.avgHits,
               fourHitRate: p.metrics.fourHitRate,

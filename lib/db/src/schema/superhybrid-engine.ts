@@ -1400,6 +1400,8 @@ export interface WalkForwardPhase {
   testedDraws: number;
   metrics: SessionMetrics;
   optimizationScore: number;
+  /** True for FREEZE phase — config is locked, no optimization performed. */
+  isFreeze?: boolean;
 }
 
 export interface WalkForwardReport {
@@ -1409,6 +1411,12 @@ export interface WalkForwardReport {
   /** OOS test results with the frozen config. */
   oosMetrics: SessionMetrics;
   oosOptimizationScore: number;
+  /** Optimization score from the VALIDATE phase (the score that selected the frozen config). */
+  validationScore: number;
+  /** Number of chronology violations in the OOS runs. */
+  chronologyViolations: number;
+  /** Number of future-data leaks detected in the OOS runs. */
+  futureDataLeaks: number;
 }
 
 /**
@@ -1482,33 +1490,95 @@ export async function runWalkForwardValidation(
   });
 
   // FREEZE: config is frozen after validation, before the OOS window is touched.
-  const frozenConfig: SuperHybridExtendedConfig = options.extendedConfig ?? DEFAULT_EXTENDED_CONFIG;
+  // FREEZE performs NO optimization — it deep-copies and locks exactly the config
+  // that produced the VALIDATE phase results. OOS_TEST is then evaluated against
+  // this frozen config only; it can never influence weights, thresholds, or parameters.
+  const frozenConfig = deepCopyConfig(options.extendedConfig ?? DEFAULT_EXTENDED_CONFIG);
   const freezeSlice = allAsc.slice(optimizeEnd, validateEnd);
+  const freezeOptimizationScore = Math.round(computeOptimizationScore(validateReport.overall, optScore) * 1000) / 1000;
   phases.push({
     name: "FREEZE",
     ...windowDates(freezeSlice),
     testedDraws: validateReport.testedDraws,
     metrics: validateReport.overall,
-    optimizationScore: Math.round(computeOptimizationScore(validateReport.overall, optScore) * 1000) / 1000,
+    optimizationScore: freezeOptimizationScore,
+    isFreeze: true,
   });
 
   const oosSlice = allAsc.slice(validateEnd);
-  const oosReport = await runWindow(oosSlice, frozenConfig);
-  phases.push({
-    name: "OOS_TEST",
-    ...windowDates(oosSlice),
-    testedDraws: oosReport.testedDraws,
-    metrics: oosReport.overall,
-    optimizationScore: Math.round(computeOptimizationScore(oosReport.overall, optScore) * 1000) / 1000,
-  });
-
-  return {
-    phases,
-    frozenConfig,
-    oosMetrics: oosReport.overall,
-    oosOptimizationScore: Math.round(computeOptimizationScore(oosReport.overall, optScore) * 1000) / 1000,
-  };
-}
+    const oosReport = await runWindow(oosSlice, frozenConfig);
+    const oosOptimizationScore = Math.round(computeOptimizationScore(oosReport.overall, optScore) * 1000) / 1000;
+    phases.push({
+      name: "OOS_TEST",
+      ...windowDates(oosSlice),
+      testedDraws: oosReport.testedDraws,
+      metrics: oosReport.overall,
+      optimizationScore: oosOptimizationScore,
+    });
+  
+    // Run chronology and future-data-leak assertions on the OOS runs
+    const chronologyViolations = countChronologyViolations(oosReport.runs);
+    const futureDataLeaks = countFutureDataLeaks(oosReport.runs, allAsc);
+  
+    return {
+      phases,
+      frozenConfig,
+      oosMetrics: oosReport.overall,
+      oosOptimizationScore,
+      validationScore: freezeOptimizationScore,
+      chronologyViolations,
+      futureDataLeaks,
+    };
+  }
+  
+  /**
+   * Deep-copies a SuperHybridExtendedConfig so the frozen config is isolated from
+   * any later mutation. Uses structuredClone when available, with a manual fallback
+   * for environments without it.
+   */
+  function deepCopyConfig(config: SuperHybridExtendedConfig): SuperHybridExtendedConfig {
+    if (typeof structuredClone === "function") {
+      return structuredClone(config);
+    }
+    return JSON.parse(JSON.stringify(config)) as SuperHybridExtendedConfig;
+  }
+  
+  /**
+   * Counts future-data leaks: a leak occurs when a prediction's source draw is
+   * not yet recorded at the time the prediction would have been made. Specifically,
+   * the source draw must exist in the history strictly before the target draw.
+   * Also verifies the source is the *latest* opposite-session draw before the target.
+   */
+  export function countFutureDataLeaks(runs: SuperHybridRun[], allAsc: SessionDraw[]): number {
+    let leaks = 0;
+    for (const run of runs) {
+      // Find the target draw in the chronological series
+      const targetIndex = allAsc.findIndex(
+        (d) => d.draw_date === run.target_date && d.drawType === run.target_session,
+      );
+      if (targetIndex < 0) {
+        leaks += 1;
+        continue;
+      }
+      // The history strictly before the target is allAsc[0..targetIndex-1]
+      const before = allAsc.slice(0, targetIndex);
+      // The source must be the latest opposite-session draw in `before`
+      const expectedSource = latestSourceBefore(before, run.target_session);
+      if (!expectedSource) {
+        leaks += 1;
+        continue;
+      }
+      if (
+        expectedSource.draw_date !== run.source_date ||
+        expectedSource.drawType !== run.source_session ||
+        JSON.stringify(expectedSource.numbers.sort((a, b) => a - b)) !==
+          JSON.stringify([...run.source_numbers].sort((a, b) => a - b))
+      ) {
+        leaks += 1;
+      }
+    }
+    return leaks;
+  }
 
 // ---------------------------------------------------------------------------
 // Chronology validation

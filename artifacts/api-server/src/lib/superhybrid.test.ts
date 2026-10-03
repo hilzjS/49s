@@ -19,10 +19,12 @@ import {
   flipFlopStats,
   flipFlopTargetOf,
   latestCompletedDraw,
-  latestSourceBefore,
-  runSuperHybridBacktest,
-  sortChronological,
-  toSessionDraws,
+    latestSourceBefore,
+    runSuperHybridBacktest,
+    runWalkForwardValidation,
+    sortChronological,
+    toSessionDraws,
+    addDaysIso,
   type DrawType,
   type SessionDraw,
   type SuperHybridPrediction,
@@ -500,9 +502,9 @@ test("SuperHybrid: multi-objective optimization score", () => {
   assert.equal(score, expected);
 });
 
-test("SuperHybrid: walk-forward validation phases", () => {
+test("SuperHybrid: walk-forward validation phases", async () => {
   const draws = bothSessionDays(START, 100);
-  const report = runSuperHybridBacktest(draws, {
+  const report = await runWalkForwardValidation(draws, {
     extendedConfig: {
       weights: DEFAULT_SUPERHYBRID_WEIGHTS,
       directionWeights: {
@@ -516,7 +518,7 @@ test("SuperHybrid: walk-forward validation phases", () => {
   });
 
   // Check that we have the expected phases
-  assert.ok(report.phases.length === 5);
+  assert.equal(report.phases.length, 5);
   assert.equal(report.phases[0].name, "TRAIN");
   assert.equal(report.phases[1].name, "OPTIMIZE");
   assert.equal(report.phases[2].name, "VALIDATE");
@@ -540,12 +542,137 @@ test("SuperHybrid: chronology validation detects violations", () => {
   });
 
   const checks = validateChronology(report.runs);
-  assert.equal(checks.length, report.runs.length);
-
-  // All checks should be valid
-  for (const check of checks) {
-    assert.ok(check.valid, `Chronology violation: ${check.sourceTimestamp} >= ${check.targetTimestamp}`);
-  }
-});
+    assert.equal(checks.length, report.runs.length);
+  
+    // All checks should be valid
+    for (const check of checks) {
+      assert.ok(check.valid, `Chronology violation: ${check.sourceTimestamp} >= ${check.targetTimestamp}`);
+    }
+  });
+  
+  test("SuperHybrid: countFutureDataLeaks returns 0 for clean runs", () => {
+    const draws = bothSessionDays(START, 45);
+    const report = runSuperHybridBacktest(draws, {
+      extendedConfig: {
+        weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+        directionWeights: {
+          LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+          TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+        },
+        flipFlopStrength: 1.0,
+        enableFlipFlop: true,
+        optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
+      },
+    });
+  
+    const allAsc = sortChronological(toSessionDraws(draws));
+    const leaks = countFutureDataLeaks(report.runs, allAsc);
+    assert.equal(leaks, 0, `No future-data leaks expected, got ${leaks}`);
+  });
 
 console.log("All SuperHybrid tests loaded.");
+
+// ---------------------------------------------------------------------------
+// NEW: Walk-forward validation hardening tests
+// ---------------------------------------------------------------------------
+
+test("SuperHybrid: walk-forward phases include FREEZE with isFreeze flag", async () => {
+  const draws = bothSessionDays(START, 100);
+  const report = await runWalkForwardValidation(draws, {
+    extendedConfig: {
+      weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+      directionWeights: {
+        LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+        TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      },
+      flipFlopStrength: 1.0,
+      enableFlipFlop: true,
+      optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
+    },
+  });
+  // The walk-forward report includes 5 phases: TRAIN, OPTIMIZE, VALIDATE, FREEZE, OOS_TEST
+  assert.equal(report.phases.length, 5);
+  assert.equal(report.phases[0].name, "TRAIN");
+  assert.equal(report.phases[1].name, "OPTIMIZE");
+  assert.equal(report.phases[2].name, "VALIDATE");
+  assert.equal(report.phases[3].name, "FREEZE");
+  assert.equal(report.phases[3].isFreeze, true);
+  assert.equal(report.phases[4].name, "OOS_TEST");
+});
+
+test("SuperHybrid: walk-forward report includes validationScore and chronology checks", async () => {
+  const draws = bothSessionDays(START, 100);
+  const report = await runWalkForwardValidation(draws, {
+    extendedConfig: {
+      weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+      directionWeights: {
+        LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+        TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      },
+      flipFlopStrength: 1.0,
+      enableFlipFlop: true,
+      optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
+    },
+  });
+  assert.ok(report.validationScore > 0, "validationScore must be positive");
+  assert.ok(report.chronologyViolations >= 0, "chronologyViolations must be non-negative");
+  assert.ok(report.futureDataLeaks >= 0, "futureDataLeaks must be non-negative");
+  // No chronology violations expected in a clean dataset
+  assert.equal(report.chronologyViolations, 0, "No chronology violations expected");
+  // No future-data leaks expected in a clean dataset
+  assert.equal(report.futureDataLeaks, 0, "No future-data leaks expected");
+});
+
+test("SuperHybrid: OOS_TEST uses frozen config and does not re-optimize", async () => {
+  const draws = bothSessionDays(START, 100);
+  const report = await runWalkForwardValidation(draws, {
+    extendedConfig: {
+      weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+      directionWeights: {
+        LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+        TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      },
+      flipFlopStrength: 1.0,
+      enableFlipFlop: true,
+      optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
+    },
+  });
+  // FREEZE phase must have isFreeze = true
+  const freezePhase = report.phases.find((p) => p.name === "FREEZE");
+  assert.ok(freezePhase?.isFreeze, "FREEZE phase must have isFreeze = true");
+  // OOS metrics must be computed with the frozen config
+  assert.ok(report.oosMetrics.testedDraws > 0, "OOS must have tested draws");
+  assert.ok(report.oosMetrics.avgHits > 0, "OOS must have positive avg hits");
+  // Frozen config must be present
+  assert.ok(report.frozenConfig, "Frozen config must be present");
+  assert.ok(report.frozenConfig.weights, "Frozen config must have weights");
+});
+
+test("SuperHybrid: OOS reproducibility with same frozen config", async () => {
+  const draws = bothSessionDays(START, 100);
+  const config = {
+    weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+    directionWeights: {
+      LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+    },
+    flipFlopStrength: 1.0,
+    enableFlipFlop: true,
+    optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
+  };
+  const report1 = await runWalkForwardValidation(draws, { extendedConfig: config });
+  // Run again with the same config — predictions must be identical
+  const report2 = await runWalkForwardValidation(draws, { extendedConfig: config });
+  // The engine is deterministic with the same config and same draws;
+  // at minimum the optimization scores should match.
+  assert.equal(
+    report1.oosOptimizationScore,
+    report2.oosOptimizationScore,
+    "OOS optimization score must be reproducible with the same frozen config",
+  );
+  assert.equal(
+    report1.oosMetrics.avgHits,
+    report2.oosMetrics.avgHits,
+    "OOS avg hits must be reproducible with the same frozen config",
+  );
+});
