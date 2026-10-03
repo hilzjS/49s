@@ -356,7 +356,11 @@ export const api = {
     ),
 
   getSuperHybridConfig: (drawType: DrawType) =>
-    get<{ success: boolean; config: SuperHybridConfig }>(`/api/superhybrid/config/${drawType}`),
+      get<{ success: boolean; config: SuperHybridConfig }>(`/api/superhybrid/config/${drawType}`),
+  
+    // Returns the active model configuration for a draw type
+    getActiveModel: (drawType: DrawType) =>
+      get<{ success: boolean; model: SuperHybridConfig }>(`/api/superhybrid/config/${drawType}`),
   getSuperHybridExtendedConfig: (drawType: DrawType) =>
     get<{ success: boolean; config: SuperHybridExtendedConfig }>(`/api/superhybrid/config/extended/${drawType}`),
   // The live flip-flop call: the latest draw determines the opposite target.
