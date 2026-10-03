@@ -243,6 +243,7 @@ export interface SuperHybridModelMeta {
 
 /** Extended SuperHybrid config with direction-specific weights and conditional flip-flop. */
 export interface SuperHybridExtendedConfig {
+  version: string;
   weights: SuperHybridWeights;
   directionWeights: {
     LUNCH_TO_TEA: SuperHybridWeights;
@@ -357,7 +358,7 @@ export const api = {
   getSuperHybridConfig: (drawType: DrawType) =>
     get<{ success: boolean; config: SuperHybridConfig }>(`/api/superhybrid/config/${drawType}`),
   getSuperHybridExtendedConfig: (drawType: DrawType) =>
-    get<{ success: boolean; config: SuperHybridExtendedConfig }>(`/api/superhybrid/config/${drawType}`),
+    get<{ success: boolean; config: SuperHybridExtendedConfig }>(`/api/superhybrid/config/extended/${drawType}`),
   // The live flip-flop call: the latest draw determines the opposite target.
   getSuperHybridPrediction: () =>
     get<{ success: boolean; prediction?: SuperHybridLivePrediction; error?: string }>(

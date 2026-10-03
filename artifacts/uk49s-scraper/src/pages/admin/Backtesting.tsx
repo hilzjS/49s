@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { FlaskConical, GitCompareArrows, Play, Shuffle, TrendingUp, BarChart3, Clock } from 'lucide-react';
+import { useState } from 'react';
+import { GitCompareArrows, Play, Shuffle, TrendingUp, BarChart3, Clock } from 'lucide-react';
 import {
   api,
   getAdminKey,
@@ -15,7 +15,7 @@ import {
   type WalkForwardReport,
   type DiagnosticsReport,
 } from '@/lib/api';
-import { useAsync, formatDate, formatDateTime } from '@/lib/useAsync';
+import { useAsync, formatDate } from '@/lib/useAsync';
 import {
   Badge,
   Balls,
@@ -28,7 +28,6 @@ import {
   PanelHeader,
   ProgressBar,
   Spinner,
-  StatCard,
   Tabs,
   percent,
 } from '@/components/ui';
@@ -45,14 +44,6 @@ const WEIGHT_LABELS: { key: keyof SuperHybridWeights; label: string }[] = [
   { key: 'flipFlop', label: 'Flip-Flop' },
   { key: 'pattern', label: 'Pattern filter' },
 ];
-
-/** Shifts a YYYY-MM-DD date by whole days without any timezone drift. */
-function shiftDays(iso: string, days: number): string {
-  const [year, month, day] = iso.slice(0, 10).split('-').map(Number);
-  const date = new Date(Date.UTC(year, month - 1, day));
-  date.setUTCDate(date.getUTCDate() + days);
-  return date.toISOString().slice(0, 10);
-}
 
 function MetricsGrid({ metrics, title, subtitle }: { metrics: SuperHybridSessionMetrics; title: string; subtitle: string }) {
   return (

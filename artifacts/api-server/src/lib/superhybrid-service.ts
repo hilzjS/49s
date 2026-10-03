@@ -282,7 +282,15 @@ export async function getSuperHybridExtendedConfig(drawType: DrawType): Promise<
     }
   }
 
-  return parseExtendedConfig(row?.description ?? null);
+  const config = parseExtendedConfig(row?.description ?? null);
+  // Defensive: ensure directionWeights always has both directions
+  if (!config.directionWeights) {
+    config.directionWeights = {
+      LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+    };
+  }
+  return config;
 }
 
 /**
@@ -308,9 +316,13 @@ export async function getSuperHybridNextPrediction(): Promise<
   const before = allAsc.filter((draw) => `${draw.draw_date}T${draw.draw_time}` < targetKey);
 
   const extendedConfig = await getSuperHybridExtendedConfig(targetType);
-  const directionWeights = extendedConfig.directionWeights;
-  const direction = targetType === "teatime" ? "LUNCH_TO_TEA" : "TEA_TO_LUNCH";
-  const weights = directionWeights[direction];
+    // Defensive: ensure directionWeights always has both directions
+    const directionWeights = extendedConfig.directionWeights ?? {
+      LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+    };
+    const direction = targetType === "teatime" ? "LUNCH_TO_TEA" : "TEA_TO_LUNCH";
+    const weights = directionWeights[direction];
 
   const prediction = buildSuperHybridPrediction({
     before,
@@ -460,8 +472,13 @@ export async function generateFlipFlopPrediction(): Promise<FlipFlopOutcome> {
     .limit(1);
 
   const extendedConfig = await getSuperHybridExtendedConfig(targetType);
-  const direction = targetType === "teatime" ? "LUNCH_TO_TEA" : "TEA_TO_LUNCH";
-  const weights = extendedConfig.directionWeights[direction];
+    // Defensive: ensure directionWeights always has both directions
+    const directionWeights = extendedConfig.directionWeights ?? {
+      LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+      TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+    };
+    const direction = targetType === "teatime" ? "LUNCH_TO_TEA" : "TEA_TO_LUNCH";
+    const weights = directionWeights[direction];
 
   const prediction = buildSuperHybridPrediction({ before, targetType, targetDate, weights, extendedConfig });
   if (!prediction) {

@@ -15,18 +15,23 @@ import {
   uk49sDraws,
   DEFAULT_SUPERHYBRID_WEIGHTS,
   SUPERHYBRID_WEIGHT_ORDER,
+  SUPERHYBRID_VERSION,
   runSuperHybridBacktestAsync,
+  runWalkForwardValidation,
+  validateChronology,
+  countChronologyViolations,
   type DrawType,
   type SuperHybridWeights,
-  type SuperHybridExtendedConfig,
-  type SuperHybridRun,
-  type AblationConfig,
-  type AblationReport,
-  type WalkForwardReport,
 } from "@workspace/db/schema";
 import { logger } from "../lib/logger";
 import { requireAdmin } from "../lib/admin-auth";
-import { getSuperHybridConfig, getSuperHybridNextPrediction, runAblationBacktest, runWalkForwardValidation } from "../lib/superhybrid-service";
+import {
+  getSuperHybridConfig,
+  getSuperHybridExtendedConfig,
+  getSuperHybridNextPrediction,
+  runAblationBacktest,
+  runWalkForwardValidation as runWalkForwardValidationService,
+} from "../lib/superhybrid-service";
 
 const router: IRouter = Router();
 
@@ -58,6 +63,24 @@ router.get("/config/:drawType", async (req: Request, res: Response) => {
   } catch (error) {
     logger.error({ error, drawType }, "Failed to get SuperHybrid config");
     res.status(500).json({ success: false, error: "Failed to get SuperHybrid config" });
+  }
+});
+
+// Extended SuperHybrid configuration: direction-specific weights, conditional
+// flip-flop and the multi-objective optimization coefficients.
+router.get("/config/extended/:drawType", async (req: Request, res: Response) => {
+  const drawType = parseDrawType(req.params.drawType);
+  if (!drawType) {
+    res.status(400).json({ error: "drawType must be 'lunchtime' or 'teatime'" });
+    return;
+  }
+
+  try {
+    const config = await getSuperHybridExtendedConfig(drawType);
+    res.json({ success: true, config: { version: SUPERHYBRID_VERSION, ...config } });
+  } catch (error) {
+    logger.error({ error, drawType }, "Failed to get extended SuperHybrid config");
+    res.status(500).json({ success: false, error: "Failed to get extended SuperHybrid config" });
   }
 });
 
@@ -280,7 +303,7 @@ router.post("/walk-forward", requireAdmin, async (req: Request, res: Response) =
     }
 
     const extendedConfig = await getSuperHybridExtendedConfig(drawType ?? "lunchtime");
-    const report = await runWalkForwardValidation(draws, {
+    const report = await runWalkForwardValidationService(draws, {
       weights: resolveWeights(req.body?.weights),
       only: drawType,
       startDate,
@@ -338,5 +361,108 @@ router.post("/diagnostics", requireAdmin, async (req: Request, res: Response) =>
     res.status(500).json({ success: false, error: "SuperHybrid diagnostics failed" });
   }
 });
+
+// Admin-only: run OOS acceptance test (walk-forward validation) and return metrics
+router.get(
+  "/acceptance-test",
+  requireAdmin,
+  async (_req: Request, res: Response) => {
+    try {
+      const draws = await db.select().from(uk49sDraws);
+      if (draws.length === 0) {
+        res.status(400).json({ error: "No draws are recorded yet." });
+        return;
+      }
+
+      // Get extended config for lunchtime (should be same for both)
+      const extendedConfig = await getSuperHybridExtendedConfig("lunchtime");
+      
+      // Run walk-forward validation with 608 max tests (matching baseline)
+      const report = await runWalkForwardValidationService(draws, {
+        extendedConfig,
+        maxTests: 608,
+      });
+
+      // Extract key metrics for acceptance test
+      const oosMetrics = report.oosMetrics;
+      const lunchMetrics = report.bySession.lunchtime;
+      const teaMetrics = report.bySession.teatime;
+      
+      // Check chronology validity
+      const violationCount = countChronologyViolations(report.runs);
+
+      res.json({
+        success: true,
+        acceptanceTest: {
+          testedDraws: oosMetrics.testedDraws,
+          avgHits: oosMetrics.avgHits,
+          bestHits: oosMetrics.bestHits,
+          fourHitRate: oosMetrics.fourHitRate,
+          boosterRate: oosMetrics.boosterRate,
+          randomAvgHits: oosMetrics.randomAvgHits,
+          frequencyAvgHits: oosMetrics.frequencyAvgHits,
+          randomBoosterRate: oosMetrics.randomBoosterRate,
+          frequencyBoosterRate: oosMetrics.frequencyBoosterRate,
+          edgeVsRandom: oosMetrics.edgeVsRandom,
+          edgeVsFrequency: oosMetrics.edgeVsFrequency,
+          hitDistribution: oosMetrics.hitDistribution,
+          rate2Plus: oosMetrics.rate2Plus,
+          rate3Plus: oosMetrics.rate3Plus,
+          zeroHitRate: oosMetrics.zeroHitRate,
+          lunchToTea: {
+            avgHits: lunchMetrics.avgHits,
+            fourHitRate: lunchMetrics.fourHitRate,
+            boosterRate: lunchMetrics.boosterRate,
+            rate2Plus: lunchMetrics.rate2Plus,
+            rate3Plus: lunchMetrics.rate3Plus,
+            zeroHitRate: lunchMetrics.zeroHitRate,
+          },
+          teaToLunch: {
+            avgHits: teaMetrics.avgHits,
+            fourHitRate: teaMetrics.fourHitRate,
+            boosterRate: teaMetrics.boosterRate,
+            rate2Plus: teaMetrics.rate2Plus,
+            rate3Plus: teaMetrics.rate3Plus,
+            zeroHitRate: teaMetrics.zeroHitRate,
+          },
+          chronologyValid: violationCount === 0,
+          chronologyViolations: violationCount,
+          totalTests: report.runs.length,
+        },
+        // Include full report for debugging
+        fullReport: {
+          strategy: report.strategy,
+          version: report.version,
+          testedDraws: report.oosMetrics.testedDraws,
+          phases: report.phases.map(p => ({
+            name: p.name,
+            startDate: p.startDate,
+            endDate: p.endDate,
+            testedDraws: p.testedDraws,
+            optimizationScore: p.optimizationScore,
+            metrics: {
+              avgHits: p.metrics.avgHits,
+              fourHitRate: p.metrics.fourHitRate,
+              rate2Plus: p.metrics.rate2Plus,
+              rate3Plus: p.metrics.rate3Plus,
+              zeroHitRate: p.metrics.zeroHitRate,
+            }
+          })),
+          frozenConfig: {
+            version: report.frozenConfig.version,
+            weights: report.frozenConfig.weights,
+            directionWeights: report.frozenConfig.directionWeights,
+            flipFlopStrength: report.frozenConfig.flipFlopStrength,
+            enableFlipFlop: report.frozenConfig.enableFlipFlop,
+            optimizationScore: report.frozenConfig.optimizationScore,
+          }
+        }
+      });
+    } catch (error) {
+      logger.error({ error }, "OOS acceptance test failed");
+      res.status(500).json({ success: false, error: error instanceof Error ? error.message : "OOS acceptance test failed" });
+    }
+  }
+);
 
 export default router;

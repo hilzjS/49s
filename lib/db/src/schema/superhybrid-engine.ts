@@ -1433,72 +1433,70 @@ export async function runWalkForwardValidation(
     throw new Error(`Not enough draws for walk-forward validation (need at least ${MIN_TRAIN * 5}, have ${total}).`);
   }
 
-  // Split into 5 phases: 40% train, 20% optimize, 20% validate, 20% OOS
+  // Split into 4 windows: 40% train, 20% optimize, 20% validate, 20% OOS.
   const trainEnd = Math.floor(total * 0.4);
   const optimizeEnd = Math.floor(total * 0.6);
   const validateEnd = Math.floor(total * 0.8);
 
+  const windowDates = (slice: SessionDraw[]) => ({
+    startDate: slice[0]?.draw_date,
+    endDate: slice[slice.length - 1]?.draw_date,
+  });
+
   const phases: WalkForwardPhase[] = [];
   const optScore = options.extendedConfig?.optimizationScore ?? DEFAULT_OPTIMIZATION_SCORE;
 
-  // Phase 1: TRAIN (first 40%)
-  const trainDraws = allAsc.slice(0, trainEnd);
-  const trainReport = await runSuperHybridBacktestAsync(
-    trainDraws.map(toUk49sDraw),
-    { ...options, startDate: trainDraws[0]?.draw_date, endDate: trainDraws[trainDraws.length - 1]?.draw_date },
-  );
+  // Every phase evaluates the FULL chronological series but only counts targets
+  // inside its window, so each prediction still uses all history strictly before
+  // its target — no leakage, and no phase is starved of training data.
+  const runWindow = async (slice: SessionDraw[], extendedConfig?: SuperHybridExtendedConfig) => {
+    const { startDate, endDate } = windowDates(slice);
+    return runSuperHybridBacktestAsync(draws, { ...options, startDate, endDate, extendedConfig });
+  };
+
+  const trainReport = await runWindow(allAsc.slice(0, trainEnd));
   phases.push({
     name: "TRAIN",
-    startDate: trainDraws[0]?.draw_date ?? "",
-    endDate: trainDraws[trainDraws.length - 1]?.draw_date ?? "",
+    ...windowDates(allAsc.slice(0, trainEnd)),
     testedDraws: trainReport.testedDraws,
     metrics: trainReport.overall,
     optimizationScore: Math.round(computeOptimizationScore(trainReport.overall, optScore) * 1000) / 1000,
   });
 
-  // Phase 2: OPTIMIZE (next 20%)
-  const optimizeDraws = allAsc.slice(trainEnd, optimizeEnd);
-  const optimizeReport = await runSuperHybridBacktestAsync(
-    optimizeDraws.map(toUk49sDraw),
-    { ...options, startDate: optimizeDraws[0]?.draw_date, endDate: optimizeDraws[optimizeDraws.length - 1]?.draw_date },
-  );
+  const optimizeReport = await runWindow(allAsc.slice(trainEnd, optimizeEnd));
   phases.push({
     name: "OPTIMIZE",
-    startDate: optimizeDraws[0]?.draw_date ?? "",
-    endDate: optimizeDraws[optimizeDraws.length - 1]?.draw_date ?? "",
+    ...windowDates(allAsc.slice(trainEnd, optimizeEnd)),
     testedDraws: optimizeReport.testedDraws,
     metrics: optimizeReport.overall,
     optimizationScore: Math.round(computeOptimizationScore(optimizeReport.overall, optScore) * 1000) / 1000,
   });
 
-  // Phase 3: VALIDATE (next 20%)
-  const validateDraws = allAsc.slice(optimizeEnd, validateEnd);
-  const validateReport = await runSuperHybridBacktestAsync(
-    validateDraws.map(toUk49sDraw),
-    { ...options, startDate: validateDraws[0]?.draw_date, endDate: validateDraws[validateDraws.length - 1]?.draw_date },
-  );
+  const validateReport = await runWindow(allAsc.slice(optimizeEnd, validateEnd));
   phases.push({
     name: "VALIDATE",
-    startDate: validateDraws[0]?.draw_date ?? "",
-    endDate: validateDraws[validateDraws.length - 1]?.draw_date ?? "",
+    ...windowDates(allAsc.slice(optimizeEnd, validateEnd)),
     testedDraws: validateReport.testedDraws,
     metrics: validateReport.overall,
     optimizationScore: Math.round(computeOptimizationScore(validateReport.overall, optScore) * 1000) / 1000,
   });
 
-  // Phase 4: FREEZE (config frozen after validation)
+  // FREEZE: config is frozen after validation, before the OOS window is touched.
   const frozenConfig: SuperHybridExtendedConfig = options.extendedConfig ?? DEFAULT_EXTENDED_CONFIG;
+  const freezeSlice = allAsc.slice(optimizeEnd, validateEnd);
+  phases.push({
+    name: "FREEZE",
+    ...windowDates(freezeSlice),
+    testedDraws: validateReport.testedDraws,
+    metrics: validateReport.overall,
+    optimizationScore: Math.round(computeOptimizationScore(validateReport.overall, optScore) * 1000) / 1000,
+  });
 
-  // Phase 5: OOS_TEST (final 20%)
-  const oosDraws = allAsc.slice(validateEnd);
-  const oosReport = await runSuperHybridBacktestAsync(
-    oosDraws.map(toUk49sDraw),
-    { ...options, startDate: oosDraws[0]?.draw_date, endDate: oosDraws[oosDraws.length - 1]?.draw_date, extendedConfig: frozenConfig },
-  );
+  const oosSlice = allAsc.slice(validateEnd);
+  const oosReport = await runWindow(oosSlice, frozenConfig);
   phases.push({
     name: "OOS_TEST",
-    startDate: oosDraws[0]?.draw_date ?? "",
-    endDate: oosDraws[oosDraws.length - 1]?.draw_date ?? "",
+    ...windowDates(oosSlice),
     testedDraws: oosReport.testedDraws,
     metrics: oosReport.overall,
     optimizationScore: Math.round(computeOptimizationScore(oosReport.overall, optScore) * 1000) / 1000,
@@ -1510,21 +1508,6 @@ export async function runWalkForwardValidation(
     oosMetrics: oosReport.overall,
     oosOptimizationScore: Math.round(computeOptimizationScore(oosReport.overall, optScore) * 1000) / 1000,
   };
-}
-
-/** Converts a SessionDraw back to a Uk49sDraw-like shape for the backtest. */
-function toUk49sDraw(draw: SessionDraw): Uk49sDraw {
-  return {
-    drawType: draw.drawType,
-    drawDate: draw.draw_date,
-    mainNumber1: draw.numbers[0] ?? 0,
-    mainNumber2: draw.numbers[1] ?? 0,
-    mainNumber3: draw.numbers[2] ?? 0,
-    mainNumber4: draw.numbers[3] ?? 0,
-    mainNumber5: draw.numbers[4] ?? 0,
-    mainNumber6: draw.numbers[5] ?? 0,
-    boosterBall: draw.bonus_numbers[0] ?? 0,
-  } as Uk49sDraw;
 }
 
 // ---------------------------------------------------------------------------
