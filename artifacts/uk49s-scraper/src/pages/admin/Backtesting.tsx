@@ -580,7 +580,7 @@ function SuperHybridBacktest() {
                   </tr>
                 </thead>
                 <tbody>
-                  {[...report.runs].reverse().slice(0, 25).map((run) => {
+                  {[...report.runs].reverse().map((run) => {
                     const sourceTs = `${run.source_date}T${run.source_session === 'lunchtime' ? '12:30' : '17:49'}`;
                     const targetTs = `${run.target_date}T${run.target_session === 'lunchtime' ? '12:30' : '17:49'}`;
                     const chronValid = sourceTs < targetTs;
