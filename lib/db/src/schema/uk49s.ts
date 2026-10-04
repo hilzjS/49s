@@ -308,12 +308,16 @@ export const uk49sPredictions = pgTable("uk49s_predictions", {
   mainHits: integer("main_hits"),
   boosterHit: boolean("booster_hit").default(false),
   status: predictionStatusEnum("status").notNull().default("pending"),
+  // User ownership of this prediction (used for per-user Free plan prediction limits)
+  userId: text("user_id"),
   // Timestamps
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 }, (table) => [
   // Unique constraint: one prediction per date + draw type
   uniqueIndex("uk49s_predictions_date_type_idx").on(table.predictionDate, table.drawType),
+  // Index for per-user prediction limit queries
+  index("uk49s_predictions_user_id_idx").on(table.userId),
   index("uk49s_predictions_type_status_idx").on(table.drawType, table.status),
   index("uk49s_predictions_type_date_idx").on(table.drawType, table.predictionDate),
 ]);
