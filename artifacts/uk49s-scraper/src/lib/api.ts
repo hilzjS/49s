@@ -368,6 +368,11 @@ export const api = {
     get<{ success: boolean; prediction?: SuperHybridLivePrediction; error?: string }>(
       '/api/superhybrid/prediction',
     ),
+  generatePrediction: (body: { drawType: DrawType; userId: string }) =>
+      request<{ success: boolean; prediction?: Prediction; error?: string }>(
+        '/api/predictions/generate',
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+      ),
   runSuperHybridBacktest: (body: {
     drawType?: DrawType | null;
     startDate?: string;

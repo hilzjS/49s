@@ -8,6 +8,7 @@
 
 import { Router, type IRouter, type Request, type Response } from "express";
 import { getLatestPrediction, getPredictionHistory } from "../lib/prediction-service";
+import { generateFlipFlopPrediction } from "../lib/superhybrid-service";
 import { MAIN_COUNT, type DrawType } from "@workspace/db/schema";
 import { logger } from "../lib/logger";
 
@@ -38,6 +39,64 @@ router.get("/latest/:drawType", async (req: Request, res: Response) => {
   } catch (error) {
     logger.error({ error, drawType }, "Failed to get latest prediction");
     res.status(500).json({ success: false, error: "Failed to get latest prediction" });
+  }
+});
+
+// Generate a prediction for a draw type (Free-plan users limited to 2/week)
+router.post("/generate", async (req: Request, res: Response) => {
+  const drawType = String(req.body?.drawType);
+  if (!validDrawType(drawType)) {
+    res.status(400).json({ error: "drawType must be 'lunchtime' or 'teatime'" });
+    return;
+  }
+
+  const userId = typeof req.body?.userId === "string" ? req.body.userId : undefined;
+
+  try {
+    const outcome = await generateFlipFlopPrediction(userId);
+    if (!outcome.success) {
+      res.status(403).json({ success: false, error: outcome.error ?? "Could not generate prediction." });
+      return;
+    }
+    res.json({ success: true, prediction: outcome.prediction });
+  } catch (error) {
+    logger.error({ error, drawType }, "Failed to generate prediction");
+    res.status(500).json({ success: false, error: "Failed to generate prediction" });
+  }
+});
+
+// Sync user plan from Supabase profile to local DB
+router.post("/sync-plan", async (req: Request, res: Response) => {
+  const { userId, planId } = req.body;
+
+  if (!userId) {
+    res.status(400).json({ error: "userId is required" });
+    return;
+  }
+
+  try {
+    // Upsert the user's plan into the local subscriptions table
+    const [existing] = await db
+      .select({ id: userSubscriptions.id })
+      .from(userSubscriptions)
+      .where(eq(userSubscriptions.userId, userId))
+      .limit(1);
+
+    if (existing) {
+      await db
+        .update(userSubscriptions)
+        .set({ planId, updatedAt: new Date() })
+        .where(eq(userSubscriptions.userId, userId));
+    } else {
+      await db
+        .insert(userSubscriptions)
+        .values({ userId, planId, createdAt: new Date(), updatedAt: new Date() });
+    }
+
+    res.json({ success: true, message: "Plan synced successfully" });
+  } catch (error) {
+    logger.error({ error, userId }, "Failed to sync user plan");
+    res.status(500).json({ success: false, error: "Failed to sync plan" });
   }
 });
 

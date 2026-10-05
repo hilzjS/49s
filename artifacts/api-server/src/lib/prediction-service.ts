@@ -154,15 +154,21 @@ export async function getPredictionInfo(predictionId: number): Promise<Predictio
 }
 
 export async function getLatestPrediction(drawType: DrawType): Promise<PredictionInfo | null> {
-  const prediction = await db
-    .select()
-    .from(uk49sPredictions)
-    .where(eq(uk49sPredictions.drawType, drawType))
-    .orderBy(desc(uk49sPredictions.predictionDate))
-    .limit(1);
+  try {
+    const prediction = await db
+      .select({ id: uk49sPredictions.id })
+      .from(uk49sPredictions)
+      .where(eq(uk49sPredictions.drawType, drawType))
+      .orderBy(desc(uk49sPredictions.predictionDate))
+      .limit(1);
 
-  if (prediction.length === 0) return null;
-  return getPredictionInfo(prediction[0].id);
+    if (prediction.length === 0) return null;
+    return getPredictionInfo(prediction[0].id);
+  } catch (error) {
+    // If the query fails (e.g. column missing from DB), return null instead of crashing
+    console.warn({ error, drawType }, "getLatestPrediction: DB query failed, returning null");
+    return null;
+  }
 }
 
 export async function getPredictionHistory(

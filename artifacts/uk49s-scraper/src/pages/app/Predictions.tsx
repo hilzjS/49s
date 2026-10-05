@@ -19,7 +19,9 @@ import {
 
 export default function Predictions() {
   const [drawType, setDrawType] = useState<DrawType>('lunchtime');
-  const { isAdmin } = useAuth();
+  const { isAdmin, profile } = useAuth();
+  const userId = profile?.id ?? null;
+  const userPlan = profile?.plan_id ?? 'free';
   const [generating, setGenerating] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
 
@@ -55,7 +57,7 @@ export default function Predictions() {
     setGenerating(true);
     setGenerateError(null);
     try {
-      await api.generatePrediction({ drawType });
+      await api.generatePrediction({ drawType, userId: userId ?? '' });
       latest.reload();
       model.reload();
     } catch (err) {
@@ -68,33 +70,56 @@ export default function Predictions() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <p className="eyebrow">Product</p>
-          <h1 className="mt-1.5 text-[26px] font-semibold tracking-[-0.02em]">Today’s Predictions</h1>
-        </div>
-        <div className="flex items-center gap-2">
-          <Tabs
-            items={[
-              { value: 'lunchtime', label: 'Lunchtime' },
-              { value: 'teatime', label: 'Teatime' },
-            ]}
-            value={drawType}
-            onChange={(value) => setDrawType(value as DrawType)}
-          />
-          {isAdmin ? (
-            <Button size="sm" variant="secondary" onClick={handleGenerate} loading={generating}>
-              <Wand2 size={15} /> Generate
-            </Button>
-          ) : null}
-          <Button variant="ghost" size="sm" onClick={() => latest.reload()} aria-label="Refresh">
-            <RefreshCw size={15} />
-          </Button>
-        </div>
-      </div>
+                <div>
+                  <p className="eyebrow">Product</p>
+                  <h1 className="mt-1.5 text-[26px] font-semibold tracking-[-0.02em]">Today’s Predictions</h1>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Tabs
+                    items={[
+                      { value: 'lunchtime', label: 'Lunchtime' },
+                      { value: 'teatime', label: 'Teatime' },
+                    ]}
+                    value={drawType}
+                    onChange={(value) => setDrawType(value as DrawType)}
+                  />
+                  {isAdmin ? (
+                    <Button size="sm" variant="secondary" onClick={handleGenerate} loading={generating}>
+                      <Wand2 size={15} /> Generate
+                    </Button>
+                  ) : null}
+                  <Button variant="ghost" size="sm" onClick={() => latest.reload()} aria-label="Refresh">
+                    <RefreshCw size={15} />
+                  </Button>
+                </div>
+              </div>
+              {userPlan === 'free' && (
+                <div className="flex items-center gap-3 text-[12px] text-[var(--text-2)]">
+                  <div className="flex items-center gap-1">
+                    <Target size={14} className="text-[var(--text)]" />
+                    <span className="font-medium">Free plan: 2 predictions per week</span>
+                  </div>
+                </div>
+              )}
 
       {generateError ? (
         <div className="rounded-lg border border-[var(--coral)]/40 bg-[var(--coral)]/10 px-4 py-3 text-[12.5px] text-[#ffc0b8]">
-          {generateError}
+          {userPlan === 'free' && generateError.toLowerCase().includes('limit reached') ? (
+            <div className="space-y-1">
+              <div className="font-medium">Free plan prediction limit reached</div>
+              <div className="text-[var(--text-3)]">{generateError}</div>
+              <div className="pt-1">
+                <a
+                  href="/plans"
+                  className="font-medium underline text-[var(--text-2)] hover:text-[var(--text)]"
+                >
+                  Upgrade to Pro or VIP for unlimited predictions
+                </a>
+              </div>
+            </div>
+          ) : (
+            generateError
+          )}
         </div>
       ) : null}
 
