@@ -35,7 +35,16 @@ export interface PredictionInfo {
 /** Matches a pending prediction against its actual draw, when recorded. */
 export async function matchPredictionWithResult(predictionId: number): Promise<void> {
   const prediction = await db
-    .select()
+    .select({
+      id: uk49sPredictions.id,
+      drawType: uk49sPredictions.drawType,
+      predictionDate: uk49sPredictions.predictionDate,
+      predictedMain1: uk49sPredictions.predictedMain1,
+      predictedMain2: uk49sPredictions.predictedMain2,
+      predictedMain3: uk49sPredictions.predictedMain3,
+      predictedMain4: uk49sPredictions.predictedMain4,
+      predictedBooster: uk49sPredictions.predictedBooster,
+    })
     .from(uk49sPredictions)
     .where(eq(uk49sPredictions.id, predictionId))
     .limit(1);
@@ -177,7 +186,30 @@ export async function getPredictionHistory(
   offset = 0,
 ): Promise<PredictionInfo[]> {
   const predictions = await db
-    .select()
+    .select({
+      id: uk49sPredictions.id,
+      drawType: uk49sPredictions.drawType,
+      predictionDate: uk49sPredictions.predictionDate,
+      predictedMain1: uk49sPredictions.predictedMain1,
+      predictedMain2: uk49sPredictions.predictedMain2,
+      predictedMain3: uk49sPredictions.predictedMain3,
+      predictedMain4: uk49sPredictions.predictedMain4,
+      predictedBooster: uk49sPredictions.predictedBooster,
+      modelConfigId: uk49sPredictions.modelConfigId,
+      trainingCutoff: uk49sPredictions.trainingCutoff,
+      status: uk49sPredictions.status,
+      mainHits: uk49sPredictions.mainHits,
+      boosterHit: uk49sPredictions.boosterHit,
+      componentScores: uk49sPredictions.componentScores,
+      actualMain1: uk49sPredictions.actualMain1,
+      actualMain2: uk49sPredictions.actualMain2,
+      actualMain3: uk49sPredictions.actualMain3,
+      actualMain4: uk49sPredictions.actualMain4,
+      actualMain5: uk49sPredictions.actualMain5,
+      actualMain6: uk49sPredictions.actualMain6,
+      actualBooster: uk49sPredictions.actualBooster,
+      createdAt: uk49sPredictions.createdAt,
+    })
     .from(uk49sPredictions)
     .where(eq(uk49sPredictions.drawType, drawType))
     .orderBy(desc(uk49sPredictions.predictionDate))
