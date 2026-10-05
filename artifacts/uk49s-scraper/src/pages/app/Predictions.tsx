@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { AlertTriangle, RefreshCw, Sparkles, Target, TrendingUp, Wand2 } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, RefreshCw, Sparkles, Target, TrendingUp, Wand2, Filter, X } from 'lucide-react';
 import { api, backtestApi, type DrawType } from '@/lib/api';
 import { useAsync, formatDate, formatDateTime } from '@/lib/useAsync';
 import { useAuth } from '@/lib/auth';
@@ -31,20 +31,53 @@ export default function Predictions() {
   const history = useAsync(() => api.getPredictionHistory(drawType, 20), [drawType]);
 
   const label = drawType === 'lunchtime' ? 'Lunchtime' : 'Teatime';
-  const prediction = latest.data?.prediction;
-  const bt = backtest.data?.backtest;
-  const activeModel = model.data?.model;
+    const prediction = latest.data?.prediction;
+    const bt = backtest.data?.backtest;
+    const activeModel = model.data?.model;
+  
+    // --- Pattern filter state ---
+    const [hitFilter, setHitFilter] = useState<number | null>(null); // 0-4, null = all
+    const [boosterFilter, setBoosterFilter] = useState<boolean | null>(null); // true/false/null
+  
+    // Apply filters to predictions
+    const filtered = useMemo(() => {
+      return history.data?.predictions ?? [];
+    }, [history.data]);
+  
+    const filteredResolved = useMemo(() => {
+      return (filtered ?? []).filter((p) => p.mainHits != null);
+    }, [filtered]);
+  
+    const hasActiveFilter = hitFilter !== null || boosterFilter !== null;
+  
+    const avgHits = filteredResolved.length
+      ? filteredResolved.reduce((sum, p) => sum + (p.mainHits ?? 0), 0) / filteredResolved.length
+      : null;
+    const fourHitCount = filteredResolved.filter((p) => p.mainHits === 4).length;
+    const boosterHits = filteredResolved.filter((p) => p.boosterHit).length;
 
-  const resolved = (history.data?.predictions ?? []).filter((p) => p.mainHits != null);
-  const avgHits = resolved.length
-    ? resolved.reduce((sum, p) => sum + (p.mainHits ?? 0), 0) / resolved.length
-    : null;
-  const topWeights = activeModel
-    ? Object.entries(activeModel.weights)
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 6)
-    : [];
-  const maxWeight = topWeights.length ? Math.max(...topWeights.map(([, value]) => value)) : 1;
+  function clearFilters() {
+    setHitFilter(null);
+    setBoosterFilter(null);
+  }
+
+  // Hit distribution for filtered predictions
+  const hitDistribution = useMemo(() => {
+    const dist: { hits: number; count: number }[] = [];
+    for (let i = 0; i <= 4; i++) {
+      dist.push({ hits: i, count: filteredResolved.filter((p) => p.mainHits === i).length });
+    }
+    return dist;
+  }, [filteredResolved]);
+
+  const maxDistCount = Math.max(...hitDistribution.map((d) => d.count), 1);
+
+  function hitBadgeTone(hits: number | null): string {
+    if (hits == null) return 'neutral';
+    if (hits >= 3) return 'mint';
+    if (hits === 2) return 'sky';
+    return 'neutral';
+  }
 
   // Poll quietly every minute so an "Awaiting draw" prediction updates to its
   // hits as soon as the result is recorded — no manual refresh, no spinner.
@@ -70,37 +103,38 @@ export default function Predictions() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
-                <div>
-                  <p className="eyebrow">Product</p>
-                  <h1 className="mt-1.5 text-[26px] font-semibold tracking-[-0.02em]">Today’s Predictions</h1>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Tabs
-                    items={[
-                      { value: 'lunchtime', label: 'Lunchtime' },
-                      { value: 'teatime', label: 'Teatime' },
-                    ]}
-                    value={drawType}
-                    onChange={(value) => setDrawType(value as DrawType)}
-                  />
-                  {isAdmin ? (
-                    <Button size="sm" variant="secondary" onClick={handleGenerate} loading={generating}>
-                      <Wand2 size={15} /> Generate
-                    </Button>
-                  ) : null}
-                  <Button variant="ghost" size="sm" onClick={() => latest.reload()} aria-label="Refresh">
-                    <RefreshCw size={15} />
-                  </Button>
-                </div>
-              </div>
-              {userPlan === 'free' && (
-                <div className="flex items-center gap-3 text-[12px] text-[var(--text-2)]">
-                  <div className="flex items-center gap-1">
-                    <Target size={14} className="text-[var(--text)]" />
-                    <span className="font-medium">Free plan: 2 predictions per week</span>
-                  </div>
-                </div>
-              )}
+        <div>
+          <p className="eyebrow">Product</p>
+          <h1 className="mt-1.5 text-[26px] font-semibold tracking-[-0.02em]">Today’s Predictions</h1>
+        </div>
+        <div className="flex items-center gap-2">
+          <Tabs
+            items={[
+              { value: 'lunchtime', label: 'Lunchtime' },
+              { value: 'teatime', label: 'Teatime' },
+            ]}
+            value={drawType}
+            onChange={(value) => setDrawType(value as DrawType)}
+          />
+          {isAdmin ? (
+            <Button size="sm" variant="secondary" onClick={handleGenerate} loading={generating}>
+              <Wand2 size={15} /> Generate
+            </Button>
+          ) : null}
+          <Button variant="ghost" size="sm" onClick={() => latest.reload()} aria-label="Refresh">
+            <RefreshCw size={15} />
+          </Button>
+        </div>
+      </div>
+
+      {userPlan === 'free' && (
+        <div className="flex items-center gap-3 text-[12px] text-[var(--text-2)]">
+          <div className="flex items-center gap-1">
+            <Target size={14} className="text-[var(--text)]" />
+            <span className="font-medium">Free plan: 2 predictions per week</span>
+          </div>
+        </div>
+      )}
 
       {generateError ? (
         <div className="rounded-lg border border-[var(--coral)]/40 bg-[var(--coral)]/10 px-4 py-3 text-[12.5px] text-[#ffc0b8]">
@@ -222,17 +256,17 @@ export default function Predictions() {
           <div className="px-5 py-5">
             <p className="stat-value">{avgHits != null ? avgHits.toFixed(2) : '—'}</p>
             <p className="mt-1 text-[12px] text-[var(--text-3)]">
-              Average main hits across {resolved.length} resolved predictions
+              Average main hits across {filteredResolved.length} resolved predictions
             </p>
             <div className="mt-4 space-y-2">
               {[4, 3, 2, 1, 0].map((hits) => {
-                const count = resolved.filter((p) => p.mainHits === hits).length;
-                const pct = resolved.length ? (count / resolved.length) * 100 : 0;
+                const count = filteredResolved.filter((p) => p.mainHits === hits).length;
+                const pct = filteredResolved.length ? (count / filteredResolved.length) * 100 : 0;
                 return (
                   <div key={hits} className="flex items-center gap-3">
-                    <span className="mono w-8 text-[11.5px] text-[var(--text-3)]">{hits} hit</span>
+                    <span className="mono w-8 text-[11.5px] text-[var(--text-3)]">{hits} hit{hits !== 1 ? 's' : ''}</span>
                     <div className="flex-1">
-                      <ProgressBar value={pct} tone={hits >= 3 ? 'mint' : 'gold'} />
+                      <ProgressBar value={pct} tone={hitBadgeTone(hits)} />
                     </div>
                     <span className="mono w-10 text-right text-[11.5px] text-[var(--text-2)]">{count}</span>
                   </div>
@@ -296,31 +330,31 @@ export default function Predictions() {
             />
           ) : (
             <div className="space-y-4 px-5 py-5">
-                          <div className="flex flex-wrap gap-2">
-                            <Badge tone={activeModel.targetMet ? 'mint' : 'neutral'}>
-                              {activeModel.targetMet ? 'target met' : 'below target'}
-                            </Badge>
-                            {activeModel.candidatesTested != null ? (
-                              <Badge tone="sky">{activeModel.candidatesTested} candidates</Badge>
-                            ) : null}
-                          </div>
-                          <div>
-                            <p className="eyebrow">Engine weights</p>
-                            <div className="mt-3 space-y-2">
-                              {topWeights.map(([name, value]) => (
-                                <div key={name} className="flex items-center gap-3">
-                                  <span className="w-24 truncate text-[11.5px] text-[var(--text-3)]">{name}</span>
-                                  <div className="flex-1">
-                                    <ProgressBar value={(value / maxWeight) * 100} tone="sky" />
-                                  </div>
-                                  <span className="mono w-12 text-right text-[11.5px] text-[var(--text-2)]">
-                                    {value.toFixed(2)}
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        </div>
+              <div className="flex flex-wrap gap-2">
+                <Badge tone={activeModel.targetMet ? 'mint' : 'neutral'}>
+                  {activeModel.targetMet ? 'target met' : 'below target'}
+                </Badge>
+                {activeModel.candidatesTested != null ? (
+                  <Badge tone="sky">{activeModel.candidatesTested} candidates</Badge>
+                ) : null}
+              </div>
+              <div>
+                <p className="eyebrow">Engine weights</p>
+                <div className="mt-3 space-y-2">
+                  {topWeights.map(([name, value]) => (
+                    <div key={name} className="flex items-center gap-3">
+                      <span className="w-24 truncate text-[11.5px] text-[var(--text-3)]">{name}</span>
+                      <div className="flex-1">
+                        <ProgressBar value={(value / maxWeight) * 100} tone="sky" />
+                      </div>
+                      <span className="mono w-12 text-right text-[11.5px] text-[var(--text-2)]">
+                        {value.toFixed(2)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
           )}
         </Card>
       </div>
@@ -332,6 +366,71 @@ export default function Predictions() {
           random and independent — no prediction can guarantee a result.
         </p>
       </div>
+
+      {/* Pattern filter panel */}
+      {hasActiveFilter && (
+        <Card className="mt-6">
+          <PanelHeader
+            title="Pattern filter"
+            subtitle={`${filteredResolved.length} of ${history.data?.predictions?.length ?? 0} predictions shown`}
+            right={
+              <Button size="sm" variant="ghost" onClick={clearFilters}>
+                <X size={14} /> Clear
+              </Button>
+            }
+          />
+          <div className="px-5 py-4 space-y-3">
+            {/* Hit count filter */}
+            <div>
+              <p className="text-[11px] font-medium text-[var(--text-2)] uppercase">Main hits</p>
+              <div className="flex flex-wrap gap-1">
+                {[0, 1, 2, 3, 4].map((hits) => {
+                  const count = filteredResolved.filter((p) => p.mainHits === hits).length;
+                  const active = hitFilter === hits;
+                  return (
+                    <button
+                      key={hits}
+                      onClick={() => setHitFilter(active ? null : hits)}
+                      className={`flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-[11px] transition-all ${
+                        active
+                          ? 'border-[var(--mint)] bg-[var(--mint)]/20 font-medium text-[var(--mint)]'
+                          : 'border-[var(--line)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--text-3)]'}
+                    >
+                      <span>{hits}</span>
+                      <span className="text-[var(--text-3)]">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Booster filter */}
+            <div>
+              <p className="text-[11px] font-medium text-[var(--text-2)] uppercase">Booster</p>
+              <div className="flex flex-wrap gap-1">
+                <button
+                  onClick={() => setBoosterFilter(boosterFilter === true ? null : true)}
+                  className={`rounded-md border px-2.5 py-1.5 text-[11px] transition-all ${
+                    boosterFilter === true
+                      ? 'border-[var(--violet)] bg-[var(--violet)]/20 font-medium text-[var(--violet)]'
+                      : 'border-[var(--line)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--text-3)]'}
+                >
+                  Hit ({filteredResolved.filter((p) => p.boosterHit).length})
+                </button>
+                <button
+                  onClick={() => setBoosterFilter(boosterFilter === false ? null : false)}
+                  className={`rounded-md border px-2.5 py-1.5 text-[11px] transition-all ${
+                    boosterFilter === false
+                      ? 'border-[var(--sky)] bg-[var(--sky)]/20 font-medium text-[var(--sky)]'
+                      : 'border-[var(--line)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--text-3)]'}
+                >
+                  Miss ({filteredResolved.filter((p) => !p.boosterHit).length})
+                </button>
+              </div>
+            </div>
+          </div>
+        </Card>
+      )}
     </div>
   );
 }
