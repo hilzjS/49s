@@ -34,132 +34,143 @@ export interface PredictionInfo {
 
 /** Matches a pending prediction against its actual draw, when recorded. */
 export async function matchPredictionWithResult(predictionId: number): Promise<void> {
-  const prediction = await db
-    .select({
-      id: uk49sPredictions.id,
-      drawType: uk49sPredictions.drawType,
-      predictionDate: uk49sPredictions.predictionDate,
-      predictedMain1: uk49sPredictions.predictedMain1,
-      predictedMain2: uk49sPredictions.predictedMain2,
-      predictedMain3: uk49sPredictions.predictedMain3,
-      predictedMain4: uk49sPredictions.predictedMain4,
-      predictedBooster: uk49sPredictions.predictedBooster,
-    })
-    .from(uk49sPredictions)
-    .where(eq(uk49sPredictions.id, predictionId))
-    .limit(1);
+  try {
+    const prediction = await db
+      .select({
+        id: uk49sPredictions.id,
+        drawType: uk49sPredictions.drawType,
+        predictionDate: uk49sPredictions.predictionDate,
+        predictedMain1: uk49sPredictions.predictedMain1,
+        predictedMain2: uk49sPredictions.predictedMain2,
+        predictedMain3: uk49sPredictions.predictedMain3,
+        predictedMain4: uk49sPredictions.predictedMain4,
+        predictedBooster: uk49sPredictions.predictedBooster,
+      })
+      .from(uk49sPredictions)
+      .where(eq(uk49sPredictions.id, predictionId))
+      .limit(1);
 
-  if (prediction.length === 0) return;
-  const p = prediction[0];
+    if (prediction.length === 0) return;
+    const p = prediction[0];
 
-  const actualDraw = await db
-    .select()
-    .from(uk49sDraws)
-    .where(and(eq(uk49sDraws.drawDate, p.predictionDate), eq(uk49sDraws.drawType, p.drawType)))
-    .limit(1);
+    const actualDraw = await db
+      .select()
+      .from(uk49sDraws)
+      .where(and(eq(uk49sDraws.drawDate, p.predictionDate), eq(uk49sDraws.drawType, p.drawType)))
+      .limit(1);
 
-  if (actualDraw.length === 0) return;
+    if (actualDraw.length === 0) return;
 
-  const draw = actualDraw[0];
-  const actualMain = drawToNumbers(draw).main;
-  const predictedMain = [p.predictedMain1, p.predictedMain2, p.predictedMain3, p.predictedMain4];
-  const mainHits = predictedMain.filter((n) => actualMain.includes(n)).length;
-  const boosterHit = p.predictedBooster === draw.boosterBall;
+    const draw = actualDraw[0];
+    const actualMain = drawToNumbers(draw).main;
+    const predictedMain = [p.predictedMain1, p.predictedMain2, p.predictedMain3, p.predictedMain4];
+    const mainHits = predictedMain.filter((n) => actualMain.includes(n)).length;
+    const boosterHit = p.predictedBooster === draw.boosterBall;
 
-  await db
-    .update(uk49sPredictions)
-    .set({
-      matchedDrawId: draw.id,
-      actualMain1: actualMain[0],
-      actualMain2: actualMain[1],
-      actualMain3: actualMain[2],
-      actualMain4: actualMain[3],
-      actualMain5: actualMain[4],
-      actualMain6: actualMain[5],
-      actualBooster: draw.boosterBall,
-      mainHits,
-      boosterHit,
-      status: "matched",
-      updatedAt: new Date(),
-    })
-    .where(eq(uk49sPredictions.id, predictionId));
+    await db
+      .update(uk49sPredictions)
+      .set({
+        matchedDrawId: draw.id,
+        actualMain1: actualMain[0],
+        actualMain2: actualMain[1],
+        actualMain3: actualMain[2],
+        actualMain4: actualMain[3],
+        actualMain5: actualMain[4],
+        actualMain6: actualMain[5],
+        actualBooster: draw.boosterBall,
+        mainHits,
+        boosterHit,
+        status: "matched",
+        updatedAt: new Date(),
+      })
+      .where(eq(uk49sPredictions.id, predictionId));
+  } catch (error) {
+    // Log the error but don't throw because this is called from background processes
+    console.warn({ error, predictionId }, "matchPredictionWithResult: failed to match prediction");
+  }
 }
 
 export async function getPredictionInfo(predictionId: number): Promise<PredictionInfo | null> {
-  const prediction = await db
-    .select({
-      id: uk49sPredictions.id,
-      drawType: uk49sPredictions.drawType,
-      predictionDate: uk49sPredictions.predictionDate,
-      predictedMain1: uk49sPredictions.predictedMain1,
-      predictedMain2: uk49sPredictions.predictedMain2,
-      predictedMain3: uk49sPredictions.predictedMain3,
-      predictedMain4: uk49sPredictions.predictedMain4,
-      predictedBooster: uk49sPredictions.predictedBooster,
-      modelConfigId: uk49sPredictions.modelConfigId,
-      trainingCutoff: uk49sPredictions.trainingCutoff,
-      status: uk49sPredictions.status,
-      mainHits: uk49sPredictions.mainHits,
-      boosterHit: uk49sPredictions.boosterHit,
-      componentScores: uk49sPredictions.componentScores,
-      actualMain1: uk49sPredictions.actualMain1,
-      actualMain2: uk49sPredictions.actualMain2,
-      actualMain3: uk49sPredictions.actualMain3,
-      actualMain4: uk49sPredictions.actualMain4,
-      actualMain5: uk49sPredictions.actualMain5,
-      actualMain6: uk49sPredictions.actualMain6,
-      actualBooster: uk49sPredictions.actualBooster,
-      createdAt: uk49sPredictions.createdAt,
-    })
-    .from(uk49sPredictions)
-    .where(eq(uk49sPredictions.id, predictionId))
-    .limit(1);
+  try {
+    const prediction = await db
+      .select({
+        id: uk49sPredictions.id,
+        drawType: uk49sPredictions.drawType,
+        predictionDate: uk49sPredictions.predictionDate,
+        predictedMain1: uk49sPredictions.predictedMain1,
+        predictedMain2: uk49sPredictions.predictedMain2,
+        predictedMain3: uk49sPredictions.predictedMain3,
+        predictedMain4: uk49sPredictions.predictedMain4,
+        predictedBooster: uk49sPredictions.predictedBooster,
+        modelConfigId: uk49sPredictions.modelConfigId,
+        trainingCutoff: uk49sPredictions.trainingCutoff,
+        status: uk49sPredictions.status,
+        mainHits: uk49sPredictions.mainHits,
+        boosterHit: uk49sPredictions.boosterHit,
+        componentScores: uk49sPredictions.componentScores,
+        actualMain1: uk49sPredictions.actualMain1,
+        actualMain2: uk49sPredictions.actualMain2,
+        actualMain3: uk49sPredictions.actualMain3,
+        actualMain4: uk49sPredictions.actualMain4,
+        actualMain5: uk49sPredictions.actualMain5,
+        actualMain6: uk49sPredictions.actualMain6,
+        actualBooster: uk49sPredictions.actualBooster,
+        createdAt: uk49sPredictions.createdAt,
+      })
+      .from(uk49sPredictions)
+      .where(eq(uk49sPredictions.id, predictionId))
+      .limit(1);
 
-  if (prediction.length === 0) return null;
-  const p = prediction[0];
+    if (prediction.length === 0) return null;
+    const p = prediction[0];
 
-  // Provenance carried in the component-scores JSON (flip-flop calls record the
-  // strategy and their source draw; legacy rows have neither).
-  let strategy: string | null = null;
-  let sourceSession: DrawType | null = null;
-  let sourceDate: string | null = null;
-  if (p.componentScores) {
-    try {
-      const meta = JSON.parse(p.componentScores) as {
-        strategy?: string;
-        source?: { drawType?: DrawType; drawDate?: string };
-      };
-      strategy = typeof meta.strategy === "string" ? meta.strategy : null;
-      if (meta.source?.drawType === "lunchtime" || meta.source?.drawType === "teatime") {
-        sourceSession = meta.source.drawType;
+    // Provenance carried in the component-scores JSON (flip-flop calls record the
+    // strategy and their source draw; legacy rows have neither).
+    let strategy: string | null = null;
+    let sourceSession: DrawType | null = null;
+    let sourceDate: string | null = null;
+    if (p.componentScores) {
+      try {
+        const meta = JSON.parse(p.componentScores) as {
+          strategy?: string;
+          source?: { drawType?: DrawType; drawDate?: string };
+        };
+        strategy = typeof meta.strategy === "string" ? meta.strategy : null;
+        if (meta.source?.drawType === "lunchtime" || meta.source?.drawType === "teatime") {
+          sourceSession = meta.source.drawType;
+        }
+        if (typeof meta.source?.drawDate === "string") sourceDate = meta.source.drawDate;
+      } catch {
+        // Ignore unparseable metadata — the numbers are unaffected.
       }
-      if (typeof meta.source?.drawDate === "string") sourceDate = meta.source.drawDate;
-    } catch {
-      // Ignore unparseable metadata — the numbers are unaffected.
     }
-  }
 
-  return {
-    id: p.id,
-    drawType: p.drawType,
-    predictionDate: p.predictionDate,
-    predictedMain: [p.predictedMain1, p.predictedMain2, p.predictedMain3, p.predictedMain4],
-    predictedBooster: p.predictedBooster,
-    modelConfigId: p.modelConfigId,
-    trainingCutoff: p.trainingCutoff,
-    status: p.status,
-    mainHits: p.mainHits,
-    boosterHit: p.boosterHit,
-    actualMain:
-      p.actualMain1 !== null
-        ? [p.actualMain1, p.actualMain2!, p.actualMain3!, p.actualMain4!, p.actualMain5!, p.actualMain6!]
-        : null,
-    actualBooster: p.actualBooster,
-    createdAt: p.createdAt,
-    strategy,
-    sourceSession,
-    sourceDate,
-  };
+    return {
+      id: p.id,
+      drawType: p.drawType,
+      predictionDate: p.predictionDate,
+      predictedMain: [p.predictedMain1, p.predictedMain2, p.predictedMain3, p.predictedMain4],
+      predictedBooster: p.predictedBooster,
+      modelConfigId: p.modelConfigId,
+      trainingCutoff: p.trainingCutoff,
+      status: p.status,
+      mainHits: p.mainHits,
+      boosterHit: p.boosterHit,
+      actualMain:
+        p.actualMain1 !== null
+          ? [p.actualMain1, p.actualMain2, p.actualMain3, p.actualMain4, p.actualMain5, p.actualMain6]
+          : null,
+      actualBooster: p.actualBooster,
+      createdAt: p.createdAt,
+      strategy,
+      sourceSession,
+      sourceDate,
+    };
+  } catch (error) {
+    // If the query fails (e.g. column missing from DB), return null instead of crashing
+    console.warn({ error, predictionId }, "getPredictionInfo: DB query failed, returning null");
+    return null;
+  }
 }
 
 export async function getLatestPrediction(drawType: DrawType): Promise<PredictionInfo | null> {
@@ -186,30 +197,7 @@ export async function getPredictionHistory(
   offset = 0,
 ): Promise<PredictionInfo[]> {
   const predictions = await db
-    .select({
-      id: uk49sPredictions.id,
-      drawType: uk49sPredictions.drawType,
-      predictionDate: uk49sPredictions.predictionDate,
-      predictedMain1: uk49sPredictions.predictedMain1,
-      predictedMain2: uk49sPredictions.predictedMain2,
-      predictedMain3: uk49sPredictions.predictedMain3,
-      predictedMain4: uk49sPredictions.predictedMain4,
-      predictedBooster: uk49sPredictions.predictedBooster,
-      modelConfigId: uk49sPredictions.modelConfigId,
-      trainingCutoff: uk49sPredictions.trainingCutoff,
-      status: uk49sPredictions.status,
-      mainHits: uk49sPredictions.mainHits,
-      boosterHit: uk49sPredictions.boosterHit,
-      componentScores: uk49sPredictions.componentScores,
-      actualMain1: uk49sPredictions.actualMain1,
-      actualMain2: uk49sPredictions.actualMain2,
-      actualMain3: uk49sPredictions.actualMain3,
-      actualMain4: uk49sPredictions.actualMain4,
-      actualMain5: uk49sPredictions.actualMain5,
-      actualMain6: uk49sPredictions.actualMain6,
-      actualBooster: uk49sPredictions.actualBooster,
-      createdAt: uk49sPredictions.createdAt,
-    })
+    .select({ id: uk49sPredictions.id })
     .from(uk49sPredictions)
     .where(eq(uk49sPredictions.drawType, drawType))
     .orderBy(desc(uk49sPredictions.predictionDate))

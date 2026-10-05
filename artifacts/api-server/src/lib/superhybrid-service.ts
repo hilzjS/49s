@@ -595,6 +595,7 @@ export async function generateFlipFlopPrediction(userId?: string): Promise<FlipF
     overallScore: prediction.confidence,
     status: "pending" as const,
     updatedAt: new Date(),
+    ...(userId ? { userId } : {}),
   };
 
   if (existing.length > 0) {
