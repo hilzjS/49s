@@ -7,9 +7,11 @@
  */
 
 import { Router, type IRouter, type Request, type Response } from "express";
+import { db } from "@workspace/db";
 import { getLatestPrediction, getPredictionHistory } from "../lib/prediction-service";
 import { generateFlipFlopPrediction } from "../lib/superhybrid-service";
-import { MAIN_COUNT, type DrawType } from "@workspace/db/schema";
+import { MAIN_COUNT, userSubscriptions, type DrawType } from "@workspace/db/schema";
+import { eq } from "drizzle-orm";
 import { logger } from "../lib/logger";
 
 const router: IRouter = Router();
