@@ -277,6 +277,17 @@ export const uk49sBacktestRuns = pgTable("uk49s_backtest_runs", {
   index("uk49s_backtest_runs_config_idx").on(table.modelConfigId),
 ]);
 
+// User Subscriptions Table - stores user plan info for server-side limit enforcement
+export const userSubscriptions = pgTable("user_subscriptions", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull().unique(),
+  planId: text("plan_id").notNull().default("free"),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => [
+  index("user_subscriptions_user_id_idx").on(table.userId),
+]);
+
 // Predictions Table - stores generated predictions
 export const uk49sPredictions = pgTable("uk49s_predictions", {
   id: serial("id").primaryKey(),
@@ -330,6 +341,7 @@ export const insertUk49sOptimizerConfigSchema = createInsertSchema(uk49sOptimize
 export const insertUk49sOptimizerRunSchema = createInsertSchema(uk49sOptimizerRuns).omit({ id: true });
 export const insertUk49sBacktestRunSchema = createInsertSchema(uk49sBacktestRuns).omit({ id: true });
 export const insertUk49sPredictionSchema = createInsertSchema(uk49sPredictions).omit({ id: true });
+export const insertUserSubscriptionSchema = createInsertSchema(userSubscriptions).omit({ id: true });
 
 // Type exports
 export type InsertUk49sDraw = z.infer<typeof insertUk49sDrawSchema>;
@@ -346,6 +358,8 @@ export type InsertUk49sBacktestRun = z.infer<typeof insertUk49sBacktestRunSchema
 export type Uk49sBacktestRun = typeof uk49sBacktestRuns.$inferSelect;
 export type InsertUk49sPrediction = z.infer<typeof insertUk49sPredictionSchema>;
 export type Uk49sPrediction = typeof uk49sPredictions.$inferSelect;
+export type InsertUserSubscription = z.infer<typeof insertUserSubscriptionSchema>;
+export type UserSubscription = typeof userSubscriptions.$inferSelect;
 
 // Draw type helper
 export type DrawType = "lunchtime" | "teatime";

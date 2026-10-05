@@ -21,6 +21,7 @@ import {
   uk49sDraws,
   uk49sModelConfigs,
   uk49sPredictions,
+  userSubscriptions,
   DEFAULT_SUPERHYBRID_WEIGHTS,
   SUPERHYBRID_STRATEGY,
   SUPERHYBRID_VERSION,
@@ -48,7 +49,7 @@ import {
   type AblationReport,
   type WalkForwardReport,
 } from "@workspace/db/schema";
-import { and, eq } from "drizzle-orm";
+import { and, eq, gte } from "drizzle-orm";
 import { getPredictionInfo, matchPredictionWithResult, type PredictionInfo } from "./prediction-service";
 import { logger } from "./logger";
 
@@ -84,7 +85,63 @@ export interface SuperHybridLivePrediction {
 
 const SESSION_LABEL: Record<DrawType, string> = { lunchtime: "LUNCH", teatime: "TEA" };
 
-// Existing model-config columns carrying the eight SuperHybrid weights (the
+// ---------------------------------------------------------------------------
+// Free plan prediction limit enforcement
+// ---------------------------------------------------------------------------
+
+/** Maximum predictions a Free user may generate per rolling 7-day window. */
+const FREE_PLAN_MAX_PREDICTIONS_PER_WEEK = 2;
+
+/**
+ * Returns the user's current plan from the subscriptions table.
+ * Unknown users are treated as Free by default.
+ */
+async function getUserPlan(userId: string): Promise<"free" | "pro" | "vip"> {
+  const row = await db
+    .select({ planId: userSubscriptions.planId })
+    .from(userSubscriptions)
+    .where(eq(userSubscriptions.userId, userId))
+    .limit(1);
+  const planId = row[0]?.planId;
+  if (planId === "pro" || planId === "vip") return planId as "pro" | "vip";
+  return "free";
+}
+
+/**
+ * Counts predictions the user created in the current rolling 7-day window.
+ * Uses a strictly-inclusive window: any prediction older than 7 days is excluded.
+ */
+async function countUserPredictionsInWeek(userId: string): Promise<number> {
+  const sevenDaysAgo = new Date();
+  sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+
+  const rows = await db
+    .select({ id: uk49sPredictions.id })
+    .from(uk49sPredictions)
+    .where(and(eq(uk49sPredictions.userId, userId), gte(uk49sPredictions.createdAt, sevenDaysAgo)));
+  return rows.length;
+}
+
+/**
+ * Determines whether the user is allowed to generate another prediction.
+ * Free users are capped at 2 predictions per rolling 7-day window.
+ * Pro/VIP users have no prediction cap.
+ */
+export async function checkPredictionLimit(userId: string): Promise<{ allowed: boolean; message: string | null }> {
+  const plan = await getUserPlan(userId);
+  if (plan !== "free") {
+    return { allowed: true, message: null };
+  }
+
+  const used = await countUserPredictionsInWeek(userId);
+  if (used >= FREE_PLAN_MAX_PREDICTIONS_PER_WEEK) {
+    return {
+      allowed: false,
+      message: `Free plan limit reached: ${used} prediction${used === 1 ? "" : "s"} used this week. Upgrade to Pro or VIP for unlimited predictions.`,
+    };
+  }
+  return { allowed: true, message: null };
+}
 // strategy reuses the current infrastructure rather than a new table).
 function weightsToColumns(weights: SuperHybridWeights) {
   return {
@@ -437,8 +494,29 @@ export interface FlipFlopOutcome {
  * 4. If a prediction already exists for that exact target, keep it (never a
  *    duplicate); otherwise generate exactly one flip-flop prediction and store
  *    it. Running repeatedly without a new draw changes nothing.
+ *
+ * @param userId - Optional user ID for Free-plan prediction-limit enforcement.
+ *                 When provided, the function checks the user's plan and
+ *                 rejects the request if the Free plan's 2-predictions-per-week
+ *                 limit has been reached.
  */
-export async function generateFlipFlopPrediction(): Promise<FlipFlopOutcome> {
+export async function generateFlipFlopPrediction(userId?: string): Promise<FlipFlopOutcome> {
+  // Enforce Free-plan prediction limit when a user is specified.
+  if (userId) {
+    const limitCheck = await checkPredictionLimit(userId);
+    if (!limitCheck.allowed) {
+      return {
+        success: false,
+        created: false,
+        target: null,
+        source: null,
+        prediction: null,
+        removedPremature: 0,
+        error: limitCheck.message ?? "Prediction limit reached.",
+      };
+    }
+  }
+
   const base: Omit<FlipFlopOutcome, "error"> = {
     success: false,
     created: false,
