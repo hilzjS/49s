@@ -354,6 +354,8 @@ export const api = {
     get<{ success: boolean; count: number; statsSince?: string | null; predictions: Prediction[] }>(
       `/api/predictions/history/${drawType}?limit=${limit}`,
     ),
+  getStuckPredictions: () =>
+    get<{ success: boolean; count: number; predictions: Prediction[] }>('/api/predictions/stuck'),
 
   getSuperHybridConfig: (drawType: DrawType) =>
       get<{ success: boolean; config: SuperHybridConfig }>(`/api/superhybrid/config/${drawType}`),

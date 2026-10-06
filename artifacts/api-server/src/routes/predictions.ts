@@ -8,7 +8,7 @@
 
 import { Router, type IRouter, type Request, type Response } from "express";
 import { db } from "@workspace/db";
-import { getLatestPrediction, getPredictionHistory } from "../lib/prediction-service";
+import { getLatestPrediction, getPredictionHistory, getStuckPredictions } from "../lib/prediction-service";
 import { generateFlipFlopPrediction } from "../lib/superhybrid-service";
 import { MAIN_COUNT, userSubscriptions, type DrawType } from "@workspace/db/schema";
 import { eq } from "drizzle-orm";
@@ -125,6 +125,18 @@ router.get("/history/:drawType", async (req: Request, res: Response) => {
   } catch (error) {
     logger.error({ error, drawType }, "Failed to get prediction history");
     res.status(500).json({ success: false, error: "Failed to get prediction history" });
+  }
+});
+
+// Stuck predictions — pending predictions whose flip-flop source draw
+// has not been recorded yet (e.g. Teatime awaiting that day's Lunchtime).
+router.get("/stuck", async (_req: Request, res: Response) => {
+  try {
+    const predictions = await getStuckPredictions();
+    res.json({ success: true, count: predictions.length, predictions });
+  } catch (error) {
+    logger.error({ error }, "Failed to get stuck predictions");
+    res.status(500).json({ success: false, error: "Failed to get stuck predictions" });
   }
 });
 

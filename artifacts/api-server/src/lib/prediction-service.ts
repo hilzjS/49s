@@ -9,6 +9,7 @@
 
 import { db } from "@workspace/db";
 import { uk49sDraws, uk49sPredictions, drawToNumbers, type DrawType } from "@workspace/db/schema";
+import { addDaysIso } from "@workspace/db/schema";
 import { and, desc, eq } from "drizzle-orm";
 
 export interface PredictionInfo {
@@ -205,5 +206,44 @@ export async function getPredictionHistory(
     .offset(offset);
 
   const infos = await Promise.all(predictions.map((p) => getPredictionInfo(p.id)));
+  return infos.filter((p): p is PredictionInfo => p !== null);
+}
+
+/**
+ * Returns pending predictions whose flip-flop source draw has not been recorded
+ * yet — i.e. predictions that are "stuck" awaiting a draw that hasn't been
+ * published. A Teatime prediction for date D needs that day's Lunchtime; a
+ * Lunchtime prediction for date D needs the previous day's Teatime.
+ */
+export async function getStuckPredictions(): Promise<PredictionInfo[]> {
+  const pending = await db
+    .select({ id: uk49sPredictions.id })
+    .from(uk49sPredictions)
+    .where(eq(uk49sPredictions.status, "pending"));
+
+  if (pending.length === 0) return [];
+
+  // Fetch all recorded draws to check which source draws exist.
+  const recorded = await db
+    .select({ drawDate: uk49sDraws.drawDate, drawType: uk49sDraws.drawType })
+    .from(uk49sDraws);
+  const recordedSet = new Set(recorded.map((d) => `${d.drawDate}|${d.drawType}`));
+
+  const infos = await Promise.all(
+    pending.map(async (p) => {
+      const info = await getPredictionInfo(p.id);
+      if (!info) return null;
+
+      // Determine the required flip-flop source for this prediction.
+      const sourceType: DrawType = info.drawType === "teatime" ? "lunchtime" : "teatime";
+      const sourceDate =
+        info.drawType === "teatime"
+          ? info.predictionDate
+          : addDaysIso(info.predictionDate, -1);
+
+      return recordedSet.has(`${sourceDate}|${sourceType}`) ? null : info;
+    }),
+  );
+
   return infos.filter((p): p is PredictionInfo => p !== null);
 }

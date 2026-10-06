@@ -9,6 +9,7 @@ import {
   Sun,
   Target,
   TrendingUp,
+  AlertTriangle,
 } from 'lucide-react';
 import { api, backtestApi, type DrawType, type Prediction } from '@/lib/api';
 import { useAsync, formatDate, formatDateTime, greeting, type AsyncState } from '@/lib/useAsync';
@@ -153,6 +154,7 @@ export default function Home() {
   const teaDraws = useAsync(() => api.getLatestDraws('teatime', 4), []);
   const backtest = useAsync(() => backtestApi.getBacktestLatest('lunchtime'), []);
   const history = useAsync(() => api.getPredictionHistory('lunchtime', 5), []);
+  const stuck = useAsync(() => api.getStuckPredictions(), []);
 
   const bt = backtest.data?.backtest;
 
@@ -309,6 +311,40 @@ export default function Home() {
           </div>
         </Card>
       </div>
+
+      {/* Stuck predictions — pending predictions whose flip-flop source draw
+          hasn't been recorded yet (e.g. Teatime awaiting that day's Lunchtime). */}
+      {stuck.loading ? (
+        <Card>
+          <Spinner label="Checking for stuck predictions…" />
+        </Card>
+      ) : !stuck.data?.predictions?.length ? null : (
+        <Card>
+          <PanelHeader
+            title="Stuck predictions"
+            subtitle="Pending predictions awaiting a source draw that hasn't been recorded yet"
+            right={<AlertTriangle size={16} className="text-[var(--gold)]" />}
+          />
+          <div className="divide-y divide-[var(--line)]">
+            {stuck.data.predictions.map((p) => (
+              <div key={p.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+                <div>
+                  <p className="text-[12.5px] font-medium text-[var(--text)]">
+                    {p.drawType === 'lunchtime' ? 'Lunchtime' : 'Teatime'} · {formatDate(p.predictionDate)}
+                  </p>
+                  <p className="text-[11px] text-[var(--text-3)]">
+                    Source required:{' '}
+                    <span className="mono text-[var(--text-2)]">
+                      {p.drawType === 'teatime' ? 'LUNCH' : 'TEA'} {formatDate(p.predictionDate)}
+                    </span>
+                  </p>
+                </div>
+                <Badge tone="neutral">Awaiting source</Badge>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
     </div>
   );
 }
