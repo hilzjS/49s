@@ -220,8 +220,8 @@ export function drawTimeFor(drawType: DrawType): string {
 export function toSessionDraws(draws: Uk49sDraw[]): SessionDraw[] {
   return draws.map((draw) => ({
     drawType: draw.drawType,
-    draw_date: draw.drawDate,
-    draw_time: DRAW_TIMES[draw.drawType],
+    draw_date: draw.drawDate.trim(),
+    draw_time: DRAW_TIMES[draw.drawType].trim(),
     numbers: [
       draw.mainNumber1,
       draw.mainNumber2,

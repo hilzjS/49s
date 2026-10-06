@@ -456,12 +456,12 @@ async function removePrematurePendingPredictions(allAsc: SessionDraw[]): Promise
 
   if (pending.length === 0) return 0;
 
-  const recorded = new Set(allAsc.map((draw) => `${draw.draw_date}|${draw.drawType}`));
+  const recorded = new Set(allAsc.map((draw) => `${draw.draw_date.trim()}|${draw.drawType.trim()}`));
   const premature = pending.filter((p) => {
     // Teatime on date D needs that day's Lunchtime; Lunchtime on date D needs
     // the previous day's Teatime.
     const { sourceType, sourceDate } = flipFlopSourceOf(p.drawType, p.predictionDate);
-    return !recorded.has(`${sourceDate}|${sourceType}`);
+    return !recorded.has(`${sourceDate.trim()}|${sourceType.trim()}`);
   });
 
   for (const row of premature) {

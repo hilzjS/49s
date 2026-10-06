@@ -219,7 +219,9 @@ async function pendingPredictions(): Promise<{ id: number; drawType: DrawType; p
  * simply starts up to an hour early in summer.
  */
 function drawDue(predictionDate: string, drawType: DrawType): boolean {
-  const at = Date.parse(`${predictionDate}T${DRAW_TIMES[drawType]}:00Z`);
+  const trimmedDate = predictionDate.trim();
+  const trimmedType = drawType.trim();
+  const at = Date.parse(`${trimmedDate}T${DRAW_TIMES[trimmedType]}:00Z`);
   if (Number.isNaN(at)) return true; // unknown date → check anyway
   return at - 60 * 60 * 1000 <= Date.now();
 }

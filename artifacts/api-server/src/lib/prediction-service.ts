@@ -53,11 +53,14 @@ export async function matchPredictionWithResult(predictionId: number): Promise<v
 
     if (prediction.length === 0) return;
     const p = prediction[0];
+    // Trim drawType and predictionDate to handle potential whitespace in database storage
+    const trimmedDrawType = p.drawType.trim();
+    const trimmedPredictionDate = p.predictionDate.trim();
 
     const actualDraw = await db
       .select()
       .from(uk49sDraws)
-      .where(and(eq(uk49sDraws.drawDate, p.predictionDate), eq(uk49sDraws.drawType, p.drawType)))
+      .where(and(eq(uk49sDraws.drawDate, trimmedPredictionDate), eq(uk49sDraws.drawType, trimmedDrawType)))
       .limit(1);
 
     if (actualDraw.length === 0) return;
@@ -124,6 +127,9 @@ export async function getPredictionInfo(predictionId: number): Promise<Predictio
 
     if (prediction.length === 0) return null;
     const p = prediction[0];
+    // Trim drawType and predictionDate to handle potential whitespace in database storage
+    const trimmedDrawType = p.drawType.trim();
+    const trimmedPredictionDate = p.predictionDate.trim();
 
     // Provenance carried in the component-scores JSON (flip-flop calls record the
     // strategy and their source draw; legacy rows have neither).
@@ -148,8 +154,8 @@ export async function getPredictionInfo(predictionId: number): Promise<Predictio
 
     return {
       id: p.id,
-      drawType: p.drawType,
-      predictionDate: p.predictionDate,
+      drawType: trimmedDrawType,
+      predictionDate: trimmedPredictionDate,
       predictedMain: [p.predictedMain1, p.predictedMain2, p.predictedMain3, p.predictedMain4],
       predictedBooster: p.predictedBooster,
       modelConfigId: p.modelConfigId,
@@ -227,7 +233,7 @@ export async function getStuckPredictions(): Promise<PredictionInfo[]> {
   const recorded = await db
     .select({ drawDate: uk49sDraws.drawDate, drawType: uk49sDraws.drawType })
     .from(uk49sDraws);
-  const recordedSet = new Set(recorded.map((d) => `${d.drawDate}|${d.drawType}`));
+  const recordedSet = new Set(recorded.map((d) => `${d.drawDate.trim()}|${d.drawType.trim()}`));
 
   const infos = await Promise.all(
     pending.map(async (p) => {
@@ -241,7 +247,7 @@ export async function getStuckPredictions(): Promise<PredictionInfo[]> {
           ? info.predictionDate
           : addDaysIso(info.predictionDate, -1);
 
-      return recordedSet.has(`${sourceDate}|${sourceType}`) ? null : info;
+      return recordedSet.has(`${sourceDate.trim()}|${sourceType.trim()}`) ? null : info;
     }),
   );
 
