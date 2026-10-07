@@ -26,7 +26,6 @@ import {
   SUPERHYBRID_STRATEGY,
   SUPERHYBRID_VERSION,
   SUPERHYBRID_WEIGHT_ORDER,
-  buildSuperHybridPrediction,
   drawTimeFor,
   flipFlopSourceOf,
   flipFlopTargetOf,
@@ -49,6 +48,7 @@ import {
   type AblationReport,
   type WalkForwardReport,
 } from "@workspace/db/schema";
+import { superHybridPrediction } from "./super-hybrid-algorithm";
 import { and, eq, gte } from "drizzle-orm";
 import { getPredictionInfo, matchPredictionWithResult, type PredictionInfo } from "./prediction-service";
 import { logger } from "./logger";
@@ -379,29 +379,29 @@ export async function getSuperHybridNextPrediction(): Promise<
   // Only draws strictly before the target are eligible, exactly like the backtest.
   const before = allAsc.filter((draw) => `${draw.draw_date}T${draw.draw_time}` < targetKey);
 
-  const extendedConfig = await getSuperHybridExtendedConfig(targetType);
-    // Defensive: ensure directionWeights always has both directions
-    const directionWeights = extendedConfig.directionWeights ?? {
-      LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
-      TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
-    };
-    const direction = targetType === "teatime" ? "LUNCH_TO_TEA" : "TEA_TO_LUNCH";
-    const weights = directionWeights[direction];
+  // Convert draws to format expected by superHybridPrediction: number[][]
+  // Each draw should contain all numbers (6 main + 1 booster for UK49s)
+  const historicalDraws = before.map(draw => [
+    draw.mainNumber1,
+    draw.mainNumber2,
+    draw.mainNumber3,
+    draw.mainNumber4,
+    draw.mainNumber5,
+    draw.mainNumber6,
+    draw.boosterBall
+  ]);
 
-  const prediction = buildSuperHybridPrediction({
-    before,
-    targetType,
-    targetDate,
-    weights,
-    extendedConfig,
-  });
+  // Use the new Super Hybrid algorithm
+  const result = superHybridPrediction(historicalDraws, 4, 49);
+  const best4 = result.best_4;
+  const booster = result.booster;
 
-  if (!prediction) {
+  if (best4.length < 4) {
     const hasSourceHistory = before.some((draw) => draw.drawType === oppositeSession(targetType));
     return {
       ok: false,
       error: hasSourceHistory
-        ? `Not enough history to build a ${SESSION_LABEL[targetType]} prediction (need at least 20 prior draws).`
+        ? `Not enough history to build a ${SESSION_LABEL[targetType]} prediction (need at least 5 prior draws).`
         : `No previous ${SESSION_LABEL[oppositeSession(targetType)]} history available for ${SESSION_LABEL[targetType]} prediction.`,
     };
   }
@@ -411,14 +411,14 @@ export async function getSuperHybridNextPrediction(): Promise<
     prediction: {
       drawType: targetType,
       targetDate,
-      source: prediction.source,
-      numbers: prediction.numbers,
-      bonus_numbers: prediction.bonus_numbers,
-      confidence: prediction.confidence,
-      contributions: prediction.contributions,
+      source: { drawType: source.drawType, draw_date: source.draw_date, draw_time: source.draw_time, numbers: source.numbers, bonus_numbers: source.bonus_numbers },
+      numbers: best4,
+      bonus_numbers: [booster],
+      confidence: 0.5,
+      contributions: DEFAULT_SUPERHYBRID_WEIGHTS,
       version: SUPERHYBRID_VERSION,
       modelConfigId: null,
-      sourceLabel: `Predicting ${SESSION_LABEL[targetType]} — Source: ${SESSION_LABEL[prediction.source.drawType]} ${prediction.source.draw_date}`,
+      sourceLabel: `Predicting ${SESSION_LABEL[targetType]} — Source: ${SESSION_LABEL[source.drawType]} ${source.draw_date}`,
       cycle: {
         sourceSession: source.drawType,
         sourceDate: source.draw_date,
@@ -556,50 +556,60 @@ export async function generateFlipFlopPrediction(userId?: string): Promise<FlipF
     .where(and(eq(uk49sPredictions.predictionDate, targetDate), eq(uk49sPredictions.drawType, targetType)))
     .limit(1);
 
-  const extendedConfig = await getSuperHybridExtendedConfig(targetType);
-    // Defensive: ensure directionWeights always has both directions
-    const directionWeights = extendedConfig.directionWeights ?? {
-      LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
-      TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
-    };
-    const direction = targetType === "teatime" ? "LUNCH_TO_TEA" : "TEA_TO_LUNCH";
-    const weights = directionWeights[direction];
+  // Convert draws to format expected by superHybridPrediction: number[][]
+  // Each draw should contain all numbers (6 main + 1 booster for UK49s)
+  const historicalDraws = before.map(draw => [
+    draw.mainNumber1,
+    draw.mainNumber2,
+    draw.mainNumber3,
+    draw.mainNumber4,
+    draw.mainNumber5,
+    draw.mainNumber6,
+    draw.boosterBall
+  ]);
 
-  const prediction = buildSuperHybridPrediction({ before, targetType, targetDate, weights, extendedConfig });
-  if (!prediction) {
+  // Use the new Super Hybrid algorithm
+  const result = superHybridPrediction(historicalDraws, 4, 49);
+  const best4 = result.best_4;
+  const booster = result.booster;
+
+  if (best4.length < 4) {
     return {
       ...base,
       target,
       source: sourceRef,
       removedPremature,
-      error: `Not enough history to build the ${targetType} flip-flop call (need at least ${20} prior draws).`,
+      error: `Not enough history to build the ${targetType} flip-flop call (need at least 5 prior draws).`,
     };
   }
 
   const values = {
     drawType: targetType,
     predictionDate: targetDate,
-    predictedMain1: prediction.numbers[0],
-    predictedMain2: prediction.numbers[1],
-    predictedMain3: prediction.numbers[2],
-    predictedMain4: prediction.numbers[3],
-    predictedBooster: prediction.bonus_numbers[0],
+    predictedMain1: best4[0],
+    predictedMain2: best4[1],
+    predictedMain3: best4[2],
+    predictedMain4: best4[3],
+    predictedBooster: booster,
     modelConfigId: null,
     trainingCutoff: source.draw_date,
     componentScores: JSON.stringify({
       strategy: SUPERHYBRID_STRATEGY,
       version: SUPERHYBRID_VERSION,
       source: sourceRef,
-      weights,
-      confidence: prediction.confidence,
+      weights: DEFAULT_SUPERHYBRID_WEIGHTS,
+      confidence: 0.5,
       extendedConfig: {
-        directionWeights: extendedConfig.directionWeights,
-        flipFlopStrength: extendedConfig.flipFlopStrength,
-        enableFlipFlop: extendedConfig.enableFlipFlop,
-        optimizationScore: extendedConfig.optimizationScore,
+        directionWeights: {
+          LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+          TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
+        },
+        flipFlopStrength: 1.0,
+        enableFlipFlop: true,
+        optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
       },
     }),
-    overallScore: prediction.confidence,
+    overallScore: 0.5,
     status: "pending" as const,
     updatedAt: new Date(),
     ...(userId ? { userId } : {}),
