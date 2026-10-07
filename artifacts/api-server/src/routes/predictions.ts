@@ -10,6 +10,7 @@ import { Router, type IRouter, type Request, type Response } from "express";
 import { db } from "@workspace/db";
 import { getLatestPrediction, getPredictionHistory, getStuckPredictions } from "../lib/prediction-service";
 import { generateFlipFlopPrediction } from "../lib/superhybrid-service";
+import { updateLatestDraws } from "../lib/ingestion-service";
 import { MAIN_COUNT, userSubscriptions, type DrawType } from "@workspace/db/schema";
 import { eq } from "drizzle-orm";
 import { logger } from "../lib/logger";
@@ -55,6 +56,8 @@ router.post("/generate", async (req: Request, res: Response) => {
   const userId = typeof req.body?.userId === "string" ? req.body.userId : undefined;
 
   try {
+    // Force refresh the latest draws before generating to ensure we have current data
+    await updateLatestDraws();
     const outcome = await generateFlipFlopPrediction(userId);
     if (!outcome.success) {
       res.status(403).json({ success: false, error: outcome.error ?? "Could not generate prediction." });

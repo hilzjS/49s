@@ -286,7 +286,7 @@ function combineResults(results: IngestionResult[]): IngestionResult {
 // Update latest draws only (for daily updates)
 export async function updateLatestDraws(): Promise<FullIngestionResult> {
   const currentYear = new Date().getUTCFullYear();
-  return ingestYearBoth(currentYear, false);
+  return ingestYearBoth(currentYear, true);
 }
 
 // Refresh the latest draws WITHOUT writing a scrape-run audit row. Used by the
