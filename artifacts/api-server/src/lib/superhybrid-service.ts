@@ -95,8 +95,15 @@ const FREE_PLAN_MAX_PREDICTIONS_PER_WEEK = 2;
 /**
  * Returns the user's current plan from the subscriptions table.
  * Unknown users are treated as Free by default.
+ * Admin users (specified in ADMIN_USER_IDS env var) have Pro access.
  */
 async function getUserPlan(userId: string): Promise<"free" | "pro" | "vip"> {
+  // Check if user is an admin via environment variable
+  const adminUserIds = process.env.ADMIN_USER_IDS?.split(',').map(id => id.trim()) || [];
+  if (adminUserIds.includes(userId)) {
+    return "pro";
+  }
+
   const row = await db
     .select({ planId: userSubscriptions.planId })
     .from(userSubscriptions)
@@ -460,7 +467,7 @@ async function removePrematurePendingPredictions(allAsc: SessionDraw[]): Promise
   const premature = pending.filter((p) => {
     // Teatime on date D needs that day's Lunchtime; Lunchtime on date D needs
     // the previous day's Teatime.
-    const { sourceType, sourceDate } = flipFlopSourceOf(p.drawType, p.predictionDate);
+    const { sourceType, sourceDate } = flipFlopSourceOf(p.drawType.trim(), p.predictionDate.trim());
     return !recorded.has(`${sourceDate.trim()}|${sourceType.trim()}`);
   });
 
