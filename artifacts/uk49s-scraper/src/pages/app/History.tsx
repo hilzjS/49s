@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { History as HistoryIcon } from 'lucide-react';
 import { api, type DrawType } from '@/lib/api';
 import { useAsync, formatDate } from '@/lib/useAsync';
+import { TWO_PLUS_BONUS_CHANCE, formatSmallRate } from '@/lib/stats';
 import {
   Badge,
   Balls,
@@ -15,19 +16,43 @@ import {
   percent,
 } from '@/components/ui';
 
+type SessionFilter = DrawType | 'all';
+
 export default function History() {
-  const [drawType, setDrawType] = useState<DrawType>('lunchtime');
-  const data = useAsync(() => api.getPredictionHistory(drawType, 100), [drawType]);
+  const [session, setSession] = useState<SessionFilter>('all');
+  const data = useAsync(async () => {
+    if (session !== 'all') return api.getPredictionHistory(session, 100);
+    const [lunch, tea] = await Promise.all([
+      api.getPredictionHistory('lunchtime', 100),
+      api.getPredictionHistory('teatime', 100),
+    ]);
+    const predictions = [...lunch.predictions, ...tea.predictions].sort((a, b) => {
+      const byDate = b.predictionDate.localeCompare(a.predictionDate);
+      if (byDate !== 0) return byDate;
+      const byCreated = b.createdAt.localeCompare(a.createdAt);
+      if (byCreated !== 0) return byCreated;
+      return b.id - a.id;
+    });
+    return { ...lunch, count: predictions.length, predictions };
+  }, [session]);
 
   const predictions = data.data?.predictions ?? [];
   const resolved = useMemo(() => predictions.filter((p) => p.mainHits != null), [predictions]);
+  // Hits include the booster: every pick (4 main + booster) counts vs all 7 drawn balls.
+  const hitsOf = (p: { mainHits: number | null; boosterHit: boolean | null }) =>
+    (p.mainHits ?? 0) + (p.boosterHit ? 1 : 0);
   const avgHits = resolved.length
-    ? resolved.reduce((sum, p) => sum + (p.mainHits ?? 0), 0) / resolved.length
+    ? resolved.reduce((sum, p) => sum + hitsOf(p), 0) / resolved.length
     : null;
-  const fourHitCount = resolved.filter((p) => p.mainHits === 4).length;
+  const fourHitCount = resolved.filter((p) => hitsOf(p) >= 4).length;
   const boosterHits = resolved.filter((p) => p.boosterHit).length;
+  const derivedLines = predictions.filter((p) => p.twoPlusBonus);
+  const resolvedDerived = derivedLines.filter((p) => p.twoPlusBonus?.hit != null);
+  const twoPlusBonusHits = resolvedDerived.filter((p) => p.twoPlusBonus?.hit === true).length;
+  const twoPlusBonusRate = resolvedDerived.length ? twoPlusBonusHits / resolvedDerived.length : null;
 
-  const label = drawType === 'lunchtime' ? 'Lunchtime' : 'Teatime';
+  const label = session === 'all' ? 'All sessions' : session === 'lunchtime' ? 'Lunchtime' : 'Teatime';
+  const scopeHint = session === 'all' ? 'Lunchtime + Teatime' : `${label} session`;
 
   return (
     <div className="space-y-6">
@@ -41,11 +66,12 @@ export default function History() {
         </div>
         <Tabs
           items={[
+            { value: 'all', label: 'All sessions' },
             { value: 'lunchtime', label: 'Lunchtime' },
             { value: 'teatime', label: 'Teatime' },
           ]}
-          value={drawType}
-          onChange={(value) => setDrawType(value as DrawType)}
+          value={session}
+          onChange={(value) => setSession(value as SessionFilter)}
         />
       </div>
 
@@ -57,11 +83,50 @@ export default function History() {
       ) : null}
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <StatCard label="Predictions" value={predictions.length} hint={`${label} session`} tone="sky" />
-        <StatCard label="Avg main hits" value={avgHits != null ? avgHits.toFixed(2) : '—'} hint={`${resolved.length} resolved`} tone="mint" />
-        <StatCard label="4-hit rate" value={resolved.length ? percent(fourHitCount / resolved.length) : '—'} hint={`${fourHitCount} exact`} tone="gold" />
+        <StatCard label="Predictions" value={predictions.length} hint={scopeHint} tone="sky" />
+        <StatCard label="Avg hits (incl. booster)" value={avgHits != null ? avgHits.toFixed(2) : '—'} hint={`${resolved.length} resolved`} tone="mint" />
+        <StatCard label="4+ hit rate" value={resolved.length ? percent(fourHitCount / resolved.length) : '—'} hint={`${fourHitCount} incl. booster`} tone="gold" />
         <StatCard label="Booster hits" value={resolved.length ? percent(boosterHits / resolved.length) : '—'} hint={`${boosterHits} hits`} tone="violet" />
       </div>
+
+      <Card>
+        <PanelHeader
+          title="2+Bonus line (derived)"
+          subtitle="Top 2 engine-scored mains + the same booster — tracked separately from the official 4+1 prediction"
+        />
+        <div className="space-y-4 px-5 py-5">
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div>
+              <p className="eyebrow">Resolved derived lines</p>
+              <p className="stat-value-sm mt-1">{resolvedDerived.length}</p>
+            </div>
+            <div>
+              <p className="eyebrow">Strict 2+Bonus hits</p>
+              <p className="stat-value-sm mt-1">
+                {twoPlusBonusHits}{' '}
+                <span className="text-[12px] font-normal text-[var(--text-3)]">
+                  {twoPlusBonusRate != null ? `(${formatSmallRate(twoPlusBonusRate)})` : '—'}
+                </span>
+              </p>
+            </div>
+            <div>
+              <p className="eyebrow">Chance baseline</p>
+              <p className="stat-value-sm mt-1 text-[var(--text-2)]">
+                1 in {TWO_PLUS_BONUS_CHANCE.oneIn.toLocaleString('en-GB', { maximumFractionDigits: 1 })}
+              </p>
+              <p className="mt-1 text-[11px] text-[var(--text-3)]">
+                {formatSmallRate(TWO_PLUS_BONUS_CHANCE.probability)} per line
+              </p>
+            </div>
+          </div>
+          <p className="text-[11.5px] leading-relaxed text-[var(--text-3)]">
+            A transparent derived view of the existing engine output — not an extra prediction, and not a guarantee. A
+            strict hit requires both chosen mains among the draw&apos;s 6 main numbers and the exact booster. A single
+            2-main + exact-booster line has a chance of about 1 in 3,685 per draw, so small samples usually show zero
+            hits.
+          </p>
+        </div>
+      </Card>
 
       <Card className="overflow-hidden">
         <PanelHeader
@@ -89,6 +154,7 @@ export default function History() {
                     <th>Date</th>
                     <th>Session</th>
                     <th>Prediction</th>
+                    <th>2+Bonus (derived)</th>
                     <th>Result</th>
                     <th>Hits</th>
                   </tr>
@@ -106,6 +172,26 @@ export default function History() {
                         <Balls main={p.predictedMain} booster={p.predictedBooster} size="sm" />
                       </td>
                       <td>
+                        {p.twoPlusBonus ? (
+                          <div className="space-y-1.5">
+                            <Balls main={p.twoPlusBonus.main} booster={p.twoPlusBonus.booster} size="sm" />
+                            <Badge
+                              tone={
+                                p.twoPlusBonus.hit == null ? 'neutral' : p.twoPlusBonus.hit ? 'mint' : 'neutral'
+                              }
+                            >
+                              {p.twoPlusBonus.hit == null
+                                ? 'Awaiting draw'
+                                : p.twoPlusBonus.hit
+                                  ? 'Strict hit'
+                                  : 'No hit'}
+                            </Badge>
+                          </div>
+                        ) : (
+                          <span className="text-[12px] text-[var(--text-3)]">—</span>
+                        )}
+                      </td>
+                      <td>
                         {p.actualMain ? (
                           <Balls main={p.actualMain} booster={p.actualBooster} size="sm" />
                         ) : (
@@ -115,10 +201,10 @@ export default function History() {
                       <td>
                         <Badge
                           tone={
-                            p.mainHits == null ? 'neutral' : p.mainHits >= 3 ? 'mint' : p.mainHits === 2 ? 'sky' : 'neutral'
+                            p.mainHits == null ? 'neutral' : hitsOf(p) >= 3 ? 'mint' : hitsOf(p) === 2 ? 'sky' : 'neutral'
                           }
                         >
-                          {p.mainHits == null ? 'Pending' : `${p.mainHits} / 4${p.boosterHit ? ' +B' : ''}`}
+                          {p.mainHits == null ? 'Pending' : `${hitsOf(p)} hits${p.boosterHit ? ' (incl. B)' : ''}`}
                         </Badge>
                       </td>
                     </tr>
@@ -130,12 +216,17 @@ export default function History() {
             <div className="divide-y divide-[var(--line)] md:hidden">
               {predictions.map((p) => (
                 <div key={p.id} className="px-4 py-4">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[13px] font-medium text-[var(--text)]">{formatDate(p.predictionDate)}</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[13px] font-medium text-[var(--text)]">{formatDate(p.predictionDate)}</span>
+                      <Badge tone={p.drawType === 'lunchtime' ? 'gold' : 'sky'}>
+                        {p.drawType === 'lunchtime' ? 'Lunchtime' : 'Teatime'}
+                      </Badge>
+                    </div>
                     <Badge
-                      tone={p.mainHits == null ? 'neutral' : p.mainHits >= 3 ? 'mint' : p.mainHits === 2 ? 'sky' : 'neutral'}
+                      tone={p.mainHits == null ? 'neutral' : hitsOf(p) >= 3 ? 'mint' : hitsOf(p) === 2 ? 'sky' : 'neutral'}
                     >
-                      {p.mainHits == null ? 'Pending' : `${p.mainHits} hits`}
+                      {p.mainHits == null ? 'Pending' : `${hitsOf(p)} hits${p.boosterHit ? ' (incl. B)' : ''}`}
                     </Badge>
                   </div>
                   <div className="mt-3 space-y-2">
@@ -143,6 +234,25 @@ export default function History() {
                       <p className="eyebrow mb-1">Prediction</p>
                       <Balls main={p.predictedMain} booster={p.predictedBooster} size="sm" />
                     </div>
+                    {p.twoPlusBonus ? (
+                      <div>
+                        <p className="eyebrow mb-1">2+Bonus line (derived)</p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Balls main={p.twoPlusBonus.main} booster={p.twoPlusBonus.booster} size="sm" />
+                          <Badge
+                            tone={
+                              p.twoPlusBonus.hit == null ? 'neutral' : p.twoPlusBonus.hit ? 'mint' : 'neutral'
+                            }
+                          >
+                            {p.twoPlusBonus.hit == null
+                              ? 'Awaiting draw'
+                              : p.twoPlusBonus.hit
+                                ? 'Strict hit'
+                                : 'No hit'}
+                          </Badge>
+                        </div>
+                      </div>
+                    ) : null}
                     {p.actualMain ? (
                       <div>
                         <p className="eyebrow mb-1">Result</p>

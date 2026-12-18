@@ -17,6 +17,7 @@ import {
   type FullIngestionResult,
 } from "../lib/ingestion-service";
 import { runPredictionCycle } from "../lib/auto-predictions";
+import { resolvePendingPredictions } from "../lib/prediction-service";
 import { db } from "@workspace/db";
 import { uk49sDraws, uk49sScrapeRuns } from "@workspace/db/schema";
 import { eq, and, count, desc, asc } from "drizzle-orm";
@@ -86,25 +87,31 @@ router.post("/ingest", requireAdmin, async (req, res) => {
     if (year) {
       if (drawType && drawType !== "both") {
         const singleResult = await ingestYear(drawType, year, forceRefresh);
-        res.json(singleResult); return;
+        // A newly recorded draw resolves its prediction immediately.
+        const resolvedPredictions = await resolvePendingPredictions();
+        res.json({ ...singleResult, resolvedPredictions });
+        return;
       }
       result = await ingestYearBoth(year, forceRefresh);
     } else if (startYear && endYear) {
       result = await ingestYearRange(startYear, endYear, drawType === "both" ? undefined : drawType, forceRefresh);
     } else if (drawType === "latest") {
           result = await updateLatestDraws();
-          // A newly recorded draw is acted on immediately: run both engines, pick
-          // the winner and produce the next prediction (fire-and-forget so the
-          // ingestion response is not blocked).
+          const resolvedPredictions = await resolvePendingPredictions();
+          // A newly recorded draw is acted on immediately: produce the next
+          // prediction (fire-and-forget so the ingestion response is not blocked).
           void runPredictionCycle().catch((error: unknown) => {
             logger.error({ error }, "Post-ingestion prediction cycle failed");
           });
+          res.json({ ...result, success: true, resolvedPredictions });
+          return;
         } else {
       // Ingest all from 2015
       result = await ingestAllYears(forceRefresh);
     }
     
-    res.json({ success: true, ...result });
+    const resolvedPredictions = await resolvePendingPredictions();
+    res.json({ success: true, ...result, resolvedPredictions });
   } catch (error) {
     logger.error({ error }, "Ingestion failed");
     res.status(500).json({ success: false, error: error instanceof Error ? error.message : "Ingestion failed" });

@@ -2,6 +2,8 @@
 // This module only *consumes* the API — it contains no scraping, prediction or
 // database logic.
 
+import { supabase } from '@/integrations/supabase/client';
+
 export type DrawType = 'lunchtime' | 'teatime';
 
 const ADMIN_KEY_STORAGE = '49s_admin_key';
@@ -60,10 +62,17 @@ function get<T>(path: string): Promise<T> {
   return request<T>(path);
 }
 
-function adminPost<T>(path: string, body: unknown): Promise<T> {
+async function adminPost<T>(path: string, body: unknown): Promise<T> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   const key = getAdminKey();
   if (key) headers['x-admin-key'] = key;
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    if (token) headers.Authorization = `Bearer ${token}`;
+  } catch {
+    // Fall back to the admin key header when session lookup is unavailable.
+  }
   return request<T>(path, { method: 'POST', headers, body: JSON.stringify(body) });
 }
 
@@ -106,6 +115,18 @@ export interface DrawsResponse {
   draws: Draw[];
 }
 
+export interface TwoPlusBonusLine {
+  main: number[];
+  booster: number;
+}
+
+export interface TwoPlusBonusResult extends TwoPlusBonusLine {
+  mainHits: number | null;
+  boosterExact: boolean | null;
+  /** Strict hit: both chosen mains in the draw's 6 mains AND exact booster. */
+  hit: boolean | null;
+}
+
 export interface Prediction {
   id: number;
   drawType: DrawType;
@@ -125,6 +146,8 @@ export interface Prediction {
   /** For a flip-flop call: the source draw's session and date. */
   sourceSession: DrawType | null;
   sourceDate: string | null;
+  /** Derived top-2-mains + booster line and its strict result (not part of the official 4+1 call). */
+  twoPlusBonus: TwoPlusBonusResult | null;
 }
 
 /** The SuperHybrid strategy's eight configurable weights. */
@@ -166,6 +189,10 @@ export interface SuperHybridLivePrediction {
   bonus_numbers: number[];
   confidence: number;
   contributions: SuperHybridWeights;
+  /** Per-number component support for the selected numbers. */
+  support?: { n: number; componentSupportCount: number; finalScore: number }[];
+  /** Derived 2+Bonus line: top 2 scored mains + the same booster. */
+  twoPlusBonus?: TwoPlusBonusLine | null;
   version: string;
   modelConfigId: number | null;
   sourceLabel: string;
@@ -173,6 +200,24 @@ export interface SuperHybridLivePrediction {
   cycle: { sourceSession: DrawType; sourceDate: string; targetSession: DrawType; targetDate: string };
   /** `${targetDate}|${targetSession}` — the natural dedupe key for this step. */
   cycleKey: string;
+}
+
+export interface CoverageLine {
+  numbers: number[];
+  bonus_numbers: number[];
+  confidence: number;
+}
+
+export interface CoveragePrediction {
+  drawType: DrawType;
+  targetDate: string;
+  source: SuperHybridSource;
+  weights: SuperHybridWeights;
+  version: string;
+  modelConfigId: number | null;
+  sourceLabel: string;
+  cycleKey: string;
+  lines: CoverageLine[];
 }
 
 export interface SuperHybridSessionMetrics {
@@ -195,6 +240,22 @@ export interface SuperHybridSessionMetrics {
   rate3Plus: number;
   /** Zero-hit rate. */
   zeroHitRate: number;
+  /** Strict 2+Bonus hits on the derived top-2 line (both mains + exact booster). */
+  twoPlusBonusHits: number;
+  /** Strict 2+Bonus hit rate on the derived line (6-decimal precision). */
+  twoPlusBonusHitRate: number;
+}
+
+/** Walk-forward performance of the live engine (public, cached per draw). */
+export interface SuperHybridPerformance {
+  strategy: string;
+  version: string;
+  modelConfigId: number | null;
+  weights: SuperHybridWeights;
+  generatedAt: string;
+  window: { startDate: string | null; endDate: string | null; testedDraws: number };
+  overall: SuperHybridSessionMetrics;
+  bySession: Record<DrawType, SuperHybridSessionMetrics>;
 }
 
 export interface SuperHybridRun {
@@ -215,6 +276,8 @@ export interface SuperHybridRun {
   frequencyHits: number;
   randomBoosterHit: boolean;
   frequencyBoosterHit: boolean;
+  /** Derived 2+Bonus line (top 2 scored mains + booster) and its strict result. */
+  twoPlusBonus?: TwoPlusBonusResult | null;
 }
 
 export interface SuperHybridReport {
@@ -299,6 +362,48 @@ export interface DiagnosticsReport {
   ablation: AblationReport;
 }
 
+/** Walk-forward metrics for a 4-hit tail search candidate on one window. */
+export interface TailSearchMetrics {
+  testedDraws: number;
+  avgHits: number;
+  bestHits: number;
+  fourHitCount: number;
+  threePlusHitCount: number;
+  fourHitRate: number;
+  rate2Plus: number;
+  rate3Plus: number;
+  zeroHitRate: number;
+  boosterRate: number;
+  hitDistribution: { hits: number; lines: number; pct: number }[];
+}
+
+export interface TailSearchCandidateResult {
+  id: string;
+  label: string;
+  weights: SuperHybridWeights;
+  selection: 'weighted' | 'diversified';
+  rank: number;
+  isBest: boolean;
+  isDefault: boolean;
+  search: TailSearchMetrics;
+  oos: TailSearchMetrics;
+}
+
+export interface TailSearchReport {
+  strategy: string;
+  version: string;
+  generatedAt: string;
+  objective: string;
+  windows: {
+    search: { startDate: string | null; endDate: string | null; testedDraws: number };
+    oos: { startDate: string | null; endDate: string | null; testedDraws: number };
+  };
+  candidates: TailSearchCandidateResult[];
+  bestId: string;
+  defaultId: string;
+  warning: string;
+}
+
 export interface ScrapeRun {
   id: number;
   drawType: DrawType;
@@ -354,6 +459,11 @@ export const api = {
     get<{ success: boolean; count: number; statsSince?: string | null; predictions: Prediction[] }>(
       `/api/predictions/history/${drawType}?limit=${limit}`,
     ),
+  // Resolved predictions only (never pending) — safe for public surfaces.
+  getResolvedPredictions: (drawType: DrawType, limit = 5) =>
+    get<{ success: boolean; count: number; predictions: Prediction[] }>(
+      `/api/predictions/resolved/${drawType}?limit=${limit}`,
+    ),
   getStuckPredictions: () =>
     get<{ success: boolean; count: number; predictions: Prediction[] }>('/api/predictions/stuck'),
 
@@ -370,6 +480,14 @@ export const api = {
     get<{ success: boolean; prediction?: SuperHybridLivePrediction; error?: string }>(
       '/api/superhybrid/prediction',
     ),
+  // The same live target as N disjoint, spread-out lines (coverage mode).
+  getCoverage: (lines = 5) =>
+    get<{ success: boolean; coverage?: CoveragePrediction; error?: string }>(
+      `/api/superhybrid/coverage?lines=${lines}`,
+    ),
+  // Walk-forward performance of the same engine that produces the live call.
+  getSuperHybridPerformance: () =>
+    get<{ success: boolean; performance: SuperHybridPerformance }>('/api/superhybrid/performance'),
   generatePrediction: (body: { drawType: DrawType; userId: string }) =>
       request<{ success: boolean; prediction?: Prediction; error?: string }>(
         '/api/predictions/generate',
@@ -407,6 +525,8 @@ export const api = {
     adminPost<{ success: boolean; diagnostics: DiagnosticsReport }>('/api/superhybrid/diagnostics', {
       drawType,
     }),
+  runFourHitSearch: () =>
+    adminPost<{ success: boolean; report: TailSearchReport }>('/api/superhybrid/tail-search', {}),
 
   // -------------------------------------------------------------------------
   // Admin write endpoints (require the server-side ADMIN_API_KEY)
@@ -482,9 +602,9 @@ export interface SuperHybridDiagnosticsResponse {
 
 export const backtestApi = {
   getBacktestLatest: (drawType: DrawType) =>
-    adminPost<SuperHybridBacktestResponse>(`/api/superhybrid/backtest/latest/${drawType}`),
+    adminPost<SuperHybridBacktestResponse>(`/api/superhybrid/backtest/latest/${drawType}`, {}),
   getBacktestHistory: (drawType: DrawType, limit = 50) =>
-    adminPost<SuperHybridBacktestHistoryResponse>(`/api/superhybrid/backtest/history/${drawType}?limit=${limit}`),
+    adminPost<SuperHybridBacktestHistoryResponse>(`/api/superhybrid/backtest/history/${drawType}?limit=${limit}`, {}),
   getAblation: (body: { drawType?: DrawType | null; startDate?: string; endDate?: string; maxTests?: number; weights?: Partial<SuperHybridWeights> }) =>
     adminPost<SuperHybridAblationResponse>('/api/superhybrid/ablation', body),
   getWalkForward: (body: { drawType?: DrawType | null; startDate?: string; endDate?: string; maxTests?: number; weights?: Partial<SuperHybridWeights> }) =>

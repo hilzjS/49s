@@ -179,15 +179,6 @@ ALTER TABLE uk49s_optimizer_runs ADD COLUMN IF NOT EXISTS four_hit_predicted_mai
 ALTER TABLE uk49s_optimizer_runs ADD COLUMN IF NOT EXISTS four_hit_actual_main text;
 ALTER TABLE uk49s_optimizer_runs ADD COLUMN IF NOT EXISTS four_hit_hits integer;
 
--- Additive: per-configuration 4-hit evidence on uk49s_optimizer_configs.
-ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS max_main_hits integer;
-ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS four_hit_found boolean NOT NULL DEFAULT false;
-ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS four_hit_count integer NOT NULL DEFAULT 0;
-ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS four_hit_draw_date text;
-ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS four_hit_predicted_main text;
-ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS four_hit_actual_main text;
-ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS four_hit_hits integer;
-
 -- Additive: strategy / pool size and the superhybrid3 feature weights. These
 -- columns exist in the Drizzle schema (`lib/db/src/schema/uk49s.ts`) and are
 -- always part of every INSERT the application builds. A database created from
@@ -201,12 +192,6 @@ ALTER TABLE uk49s_model_configs     ADD COLUMN IF NOT EXISTS weight_neighbour re
 
 ALTER TABLE uk49s_optimizer_runs    ADD COLUMN IF NOT EXISTS strategy text NOT NULL DEFAULT 'superhybrid';
 ALTER TABLE uk49s_optimizer_runs    ADD COLUMN IF NOT EXISTS pool_size integer NOT NULL DEFAULT 10;
-
-ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS strategy text NOT NULL DEFAULT 'superhybrid';
-ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS pool_size integer NOT NULL DEFAULT 10;
-ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS weight_bonus_influence real NOT NULL DEFAULT 0;
-ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS weight_momentum real NOT NULL DEFAULT 0;
-ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS weight_neighbour real NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS uk49s_optimizer_runs_type_status_idx
   ON uk49s_optimizer_runs (draw_type, status);
@@ -282,6 +267,21 @@ CREATE INDEX IF NOT EXISTS uk49s_optimizer_configs_run_idx
 
 CREATE INDEX IF NOT EXISTS uk49s_optimizer_configs_type_idx
   ON uk49s_optimizer_configs (draw_type);
+
+-- Additive: columns that exist in the Drizzle schema and every application
+-- INSERT, so databases created before they were added must be backfilled.
+ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS max_main_hits integer;
+ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS four_hit_found boolean NOT NULL DEFAULT false;
+ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS four_hit_count integer NOT NULL DEFAULT 0;
+ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS four_hit_draw_date text;
+ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS four_hit_predicted_main text;
+ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS four_hit_actual_main text;
+ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS four_hit_hits integer;
+ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS strategy text NOT NULL DEFAULT 'superhybrid';
+ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS pool_size integer NOT NULL DEFAULT 10;
+ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS weight_bonus_influence real NOT NULL DEFAULT 0;
+ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS weight_momentum real NOT NULL DEFAULT 0;
+ALTER TABLE uk49s_optimizer_configs ADD COLUMN IF NOT EXISTS weight_neighbour real NOT NULL DEFAULT 0;
 
 -- ---------------------------------------------------------------------------
 -- uk49s_backtest_runs — walk-forward validation results incl. baselines
@@ -366,6 +366,23 @@ CREATE INDEX IF NOT EXISTS uk49s_predictions_type_status_idx
 CREATE INDEX IF NOT EXISTS uk49s_predictions_type_date_idx
   ON uk49s_predictions (draw_type, prediction_date);
 
+-- Additive: per-user plan and prediction ownership (Free plan limits).
+ALTER TABLE uk49s_predictions ADD COLUMN IF NOT EXISTS user_id text;
+
+CREATE INDEX IF NOT EXISTS uk49s_predictions_user_id_idx
+  ON uk49s_predictions (user_id);
+
+CREATE TABLE IF NOT EXISTS user_subscriptions (
+  id         serial PRIMARY KEY,
+  user_id    text NOT NULL UNIQUE,
+  plan_id    text NOT NULL DEFAULT 'free',
+  updated_at timestamp NOT NULL DEFAULT now(),
+  created_at timestamp NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS user_subscriptions_user_id_idx
+  ON user_subscriptions (user_id);
+
 -- ---------------------------------------------------------------------------
 -- Row Level Security
 -- ---------------------------------------------------------------------------
@@ -382,3 +399,4 @@ ALTER TABLE uk49s_draws            ENABLE ROW LEVEL SECURITY;
 ALTER TABLE uk49s_optimizer_configs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE uk49s_backtest_runs    ENABLE ROW LEVEL SECURITY;
 ALTER TABLE uk49s_predictions      ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_subscriptions     ENABLE ROW LEVEL SECURITY;

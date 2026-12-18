@@ -56,6 +56,23 @@ function resolveConnection(connectionString: string): {
     return { connectionString: clean, ssl: false };
   }
 
+  // Supabase's session-mode pooler (port 5432) caps the whole project at 15
+  // concurrent clients, which serverless functions exhaust quickly. Route
+  // pooler connections through transaction mode (port 6543) unless session
+  // mode is explicitly requested.
+  const poolMode = (process.env.DATABASE_POOL_MODE ?? "").toLowerCase();
+  if (host.endsWith(".pooler.supabase.com") && poolMode !== "session") {
+    try {
+      const url = new URL(clean);
+      if (url.port === "5432" || url.port === "") {
+        url.port = process.env.DATABASE_POOL_PORT ?? "6543";
+        clean = url.toString();
+      }
+    } catch {
+      // Keep the original string if it cannot be parsed as a URL.
+    }
+  }
+
   return { connectionString: clean, ssl: { rejectUnauthorized: false } };
 }
 
@@ -83,7 +100,14 @@ function getPool(): pg.Pool {
     }
 
     const connection = resolveConnection(connectionString);
-    poolInstance = new Pool(connection);
+    const parsedMax = Number(process.env.DATABASE_POOL_MAX);
+    poolInstance = new Pool({
+      ...connection,
+      max: Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : process.env.VERCEL ? 1 : 5,
+      idleTimeoutMillis: 10_000,
+      connectionTimeoutMillis: 10_000,
+      allowExitOnIdle: true,
+    });
   }
 
   return poolInstance;

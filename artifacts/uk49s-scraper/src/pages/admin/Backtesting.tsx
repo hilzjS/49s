@@ -1,8 +1,8 @@
-import { useState } from 'react';
-import { GitCompareArrows, Play, Shuffle, TrendingUp, BarChart3, Clock } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { GitCompareArrows, Layers, Play, Shuffle, TrendingUp, BarChart3, Clock } from 'lucide-react';
 import {
   api,
-  getAdminKey,
+  type CoveragePrediction,
   type DrawType,
   type SuperHybridConfig,
   type SuperHybridExtendedConfig,
@@ -14,8 +14,19 @@ import {
   type AblationReport,
   type WalkForwardReport,
   type DiagnosticsReport,
+  type TailSearchReport,
 } from '@/lib/api';
 import { useAsync, formatDate } from '@/lib/useAsync';
+import {
+  CHANCE,
+  TWO_PLUS_BONUS_CHANCE,
+  compareToChance,
+  coverageChance,
+  formatInterval,
+  formatProbability,
+  formatSmallRate,
+} from '@/lib/stats';
+import { ChancePanel } from '@/components/ChancePanel';
 import {
   Badge,
   Balls,
@@ -45,7 +56,13 @@ const WEIGHT_LABELS: { key: keyof SuperHybridWeights; label: string }[] = [
   { key: 'pattern', label: 'Pattern filter' },
 ];
 
+/** Total hits for a line: hits include the booster (4 mains + booster vs all 7 drawn balls). */
+function runTotalHits(run: { mainHits: number; boosterHit: boolean }): number {
+  return run.mainHits + (run.boosterHit ? 1 : 0);
+}
+
 function MetricsGrid({ metrics, title, subtitle }: { metrics: SuperHybridSessionMetrics; title: string; subtitle: string }) {
+  const cmp = compareToChance(metrics);
   return (
     <Card>
       <PanelHeader title={title} subtitle={subtitle} />
@@ -59,7 +76,7 @@ function MetricsGrid({ metrics, title, subtitle }: { metrics: SuperHybridSession
           <p className="stat-value-sm mt-1">{metrics.avgHits.toFixed(3)}</p>
         </div>
         <div>
-          <p className="eyebrow">4-hit rate</p>
+          <p className="eyebrow">4+ hit rate</p>
           <p className="stat-value-sm mt-1">{percent(metrics.fourHitRate)}</p>
         </div>
         <div>
@@ -91,6 +108,78 @@ function MetricsGrid({ metrics, title, subtitle }: { metrics: SuperHybridSession
           <p className="stat-value-sm mt-1 text-[var(--text-2)]">{percent(metrics.edgeVsFrequency)}</p>
         </div>
       </div>
+      <div className="mx-5 mb-4 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="eyebrow">2+Bonus line (derived)</p>
+          <span className="text-[11px] text-[var(--text-3)]">
+            Chance baseline: 1 in{' '}
+            {TWO_PLUS_BONUS_CHANCE.oneIn.toLocaleString('en-GB', { maximumFractionDigits: 1 })} ·{' '}
+            {formatSmallRate(TWO_PLUS_BONUS_CHANCE.probability)} per line
+          </span>
+        </div>
+        <div className="mt-3 grid grid-cols-3 gap-4">
+          <div>
+            <p className="eyebrow">Strict hits</p>
+            <p className="stat-value-sm mt-1">{metrics.twoPlusBonusHits}</p>
+          </div>
+          <div>
+            <p className="eyebrow">Hit rate</p>
+            <p className="stat-value-sm mt-1">{formatSmallRate(metrics.twoPlusBonusHitRate)}</p>
+          </div>
+          <div>
+            <p className="eyebrow">Lines tracked</p>
+            <p className="stat-value-sm mt-1">{metrics.testedDraws}</p>
+          </div>
+        </div>
+        <p className="mt-3 text-[11px] leading-relaxed text-[var(--text-3)]">
+          Derived from the same engine output — top 2 scored mains + the same booster. Strict settlement requires both
+          chosen mains among the draw&apos;s 6 mains and the exact booster. It does not change the official 4+1
+          prediction.
+        </p>
+      </div>
+      <p className="px-5 pb-4 text-[11px] text-[var(--text-3)]">
+        Hits include the booster: every predicted pick (4 main numbers + booster) counts when it matches any of the draw's 7 balls (6 main + booster).
+      </p>
+      {cmp ? (
+        <div className="border-t border-[var(--line)] p-5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="eyebrow">Chance benchmark</span>
+            <Badge tone={cmp.consistentWithChance ? 'mint' : 'coral'}>
+              {cmp.consistentWithChance ? 'Consistent with chance' : 'Outside 95% chance range'}
+            </Badge>
+            <span className="mono text-[11.5px] text-[var(--text-3)]">
+              z = {cmp.zScore >= 0 ? '+' : ''}
+              {cmp.zScore.toFixed(2)}
+            </span>
+          </div>
+          <p className="mt-2 text-[12px] text-[var(--text-2)]">
+            Avg hits <span className="mono text-[var(--text)]">{cmp.avgHits.toFixed(3)}</span> (95% CI{' '}
+            {cmp.avgHitsCi95[0].toFixed(3)}–{cmp.avgHitsCi95[1].toFixed(3)}) vs{' '}
+            <span className="mono">{cmp.chanceAvgHits.toFixed(3)}</span> expected by chance (95% range{' '}
+            {cmp.chanceAvgHitsBand95[0].toFixed(3)}–{cmp.chanceAvgHitsBand95[1].toFixed(3)}).
+          </p>
+          <table className="table mt-3">
+            <thead>
+              <tr>
+                <th>Outcome</th>
+                <th>Observed</th>
+                <th>95% CI</th>
+                <th>Chance</th>
+              </tr>
+            </thead>
+            <tbody>
+              {cmp.rates.map((rate) => (
+                <tr key={rate.key}>
+                  <td>{rate.label}</td>
+                  <td className="mono">{formatProbability(rate.observed)}</td>
+                  <td className="mono text-[var(--text-3)]">{formatInterval(rate.ci95)}</td>
+                  <td className="mono">{formatProbability(rate.chance)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
       <div className="space-y-2 border-t border-[var(--line)] p-5">
         {[...metrics.hitDistribution].reverse().map((entry) => (
           <div key={entry.hits} className="flex items-center gap-3">
@@ -100,6 +189,9 @@ function MetricsGrid({ metrics, title, subtitle }: { metrics: SuperHybridSession
             </div>
             <span className="mono w-20 text-right text-[11.5px] text-[var(--text-2)]">
               {entry.lines} · {entry.pct.toFixed(1)}%
+            </span>
+            <span className="mono w-28 text-right text-[11.5px] text-[var(--text-3)]">
+              chance {formatProbability(CHANCE.hitProbabilities[entry.hits] ?? 0)}
             </span>
           </div>
         ))}
@@ -154,8 +246,20 @@ function LivePrediction() {
               <Balls main={prediction.numbers} booster={prediction.bonus_numbers[0]} size="lg" />
             </div>
           </div>
+          {prediction.twoPlusBonus ? (
+            <div>
+              <p className="eyebrow">2+Bonus line (derived)</p>
+              <div className="mt-2">
+                <Balls main={prediction.twoPlusBonus.main} booster={prediction.twoPlusBonus.booster} size="md" />
+              </div>
+            </div>
+          ) : null}
           <p className="text-[11.5px] text-[var(--text-3)]">
-            {prediction.sourceLabel} · confidence {percent(prediction.confidence)} · {prediction.version}
+            {prediction.sourceLabel} · engine score {percent(prediction.confidence)} (relative model score, not a hit
+            probability) · {prediction.version}
+          </p>
+          <p className="text-[11.5px] text-[var(--text-3)]">
+            Chance of 4+ hits (incl. booster): about 1 in {(1 / CHANCE.fourHitRate).toLocaleString('en-GB', { maximumFractionDigits: 0 })} per line.
           </p>
         </div>
       )}
@@ -256,7 +360,7 @@ function ExampleCard({ run, direction }: { run: SuperHybridRun | null; direction
           <Balls main={run.actual} booster={run.actual_booster} size="sm" />
         </div>
         <div className="flex items-center gap-2">
-          <Badge tone={run.mainHits >= 3 ? 'mint' : 'neutral'}>{run.mainHits} main hits</Badge>
+          <Badge tone={runTotalHits(run) >= 3 ? 'mint' : 'neutral'}>{runTotalHits(run)} hits</Badge>
           <Badge tone={run.boosterHit ? 'gold' : 'neutral'}>{run.boosterHit ? 'booster hit' : 'no booster'}</Badge>
         </div>
       </div>
@@ -472,11 +576,6 @@ function SuperHybridBacktest() {
           <Button onClick={run} loading={busy}>
             <Play size={15} /> Run SuperHybrid backtest
           </Button>
-          {!getAdminKey() ? (
-            <span className="pb-1 text-[11.5px] text-[var(--text-3)]">
-              No admin key set — add it on the Scraper page only if the server rejects the request.
-            </span>
-          ) : null}
         </div>
       </Card>
 
@@ -572,6 +671,7 @@ function SuperHybridBacktest() {
                     <th>Target</th>
                     <th>Source</th>
                     <th>Prediction</th>
+                    <th>2+Bonus (derived)</th>
                     <th>Actual</th>
                     <th>Hits</th>
                     <th>Random</th>
@@ -593,12 +693,24 @@ function SuperHybridBacktest() {
                           {SESSION_LABEL[run.source_session].toUpperCase()} {run.source_date}
                         </td>
                         <td className="mono">{run.predicted.join(' ')}</td>
+                        <td>
+                          {run.twoPlusBonus ? (
+                            <div className="space-y-1">
+                              <Balls main={run.twoPlusBonus.main} booster={run.twoPlusBonus.booster} size="sm" />
+                              <Badge tone={run.twoPlusBonus.hit ? 'mint' : 'neutral'}>
+                                {run.twoPlusBonus.hit ? 'Strict hit' : 'No hit'}
+                              </Badge>
+                            </div>
+                          ) : (
+                            <span className="text-[12px] text-[var(--text-3)]">—</span>
+                          )}
+                        </td>
                         <td className="mono">{run.actual.join(' ')}</td>
                         <td>
-                          <Badge tone={run.mainHits >= 3 ? 'mint' : 'neutral'}>{run.mainHits}</Badge>
+                          <Badge tone={runTotalHits(run) >= 3 ? 'mint' : 'neutral'}>{runTotalHits(run)}</Badge>
                         </td>
-                        <td className="mono">{run.randomHits}</td>
-                        <td className="mono">{run.frequencyHits}</td>
+                        <td className="mono">{run.randomHits + (run.randomBoosterHit ? 1 : 0)}</td>
+                        <td className="mono">{run.frequencyHits + (run.frequencyBoosterHit ? 1 : 0)}</td>
                         <td>
                           <Badge tone={chronValid ? 'mint' : 'coral'}>
                             {chronValid ? '✓ valid' : '✗ invalid'}
@@ -755,7 +867,7 @@ function DiagnosticsPanel() {
     setBusy(true);
     setError(null);
     try {
-      const response = await api.getSuperHybridDiagnostics({ drawType });
+      const response = await api.getSuperHybridDiagnostics(drawType);
       setDiagnostics(response.diagnostics);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Diagnostics failed');
@@ -795,6 +907,279 @@ function DiagnosticsPanel() {
   );
 }
 
+function TailSearchResult({ report }: { report: TailSearchReport }) {
+  const best = report.candidates.find((c) => c.isBest) ?? report.candidates[0];
+  const live = report.candidates.find((c) => c.isDefault) ?? report.candidates[0];
+  const cmpBest = best ? compareToChance(best.oos) : null;
+  return (
+    <div className="space-y-4 border-t border-[var(--line)] p-5">
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="card-2 p-3">
+          <p className="eyebrow">Search window (ranking only)</p>
+          <p className="mt-1 text-[12.5px] text-[var(--text-2)]">
+            {report.windows.search.startDate} → {report.windows.search.endDate} · {report.windows.search.testedDraws} draws
+          </p>
+        </div>
+        <div className="card-2 p-3">
+          <p className="eyebrow">Held-out OOS window (verdict)</p>
+          <p className="mt-1 text-[12.5px] text-[var(--text-2)]">
+            {report.windows.oos.startDate} → {report.windows.oos.endDate} · {report.windows.oos.testedDraws} draws
+          </p>
+        </div>
+      </div>
+
+      <div className="overflow-x-auto">
+        <table className="table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Candidate</th>
+              <th className="text-right">Search · 4+ / 3+ / avg hits</th>
+              <th className="text-right">OOS · 4+ / 3+ / avg hits</th>
+            </tr>
+          </thead>
+          <tbody>
+            {report.candidates.map((c) => (
+              <tr key={c.id}>
+                <td className="mono text-[var(--text-3)]">{c.rank}</td>
+                <td>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span>{c.label}</span>
+                    {c.isBest ? <Badge tone="gold">Search winner</Badge> : null}
+                    {c.isDefault ? <Badge tone="sky">Live default</Badge> : null}
+                  </div>
+                </td>
+                <td className="mono whitespace-nowrap text-right">
+                  {c.search.fourHitCount} / {c.search.threePlusHitCount} / {c.search.avgHits.toFixed(3)}
+                </td>
+                <td className="mono whitespace-nowrap text-right">
+                  {c.oos.fourHitCount} / {c.oos.threePlusHitCount} / {c.oos.avgHits.toFixed(3)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="text-[11px] text-[var(--text-3)]">Hit counts include the booster: every predicted pick (4 main + booster) counts when it matches any of the draw's 7 balls.</p>
+
+      {best && live && cmpBest ? (
+        <div className="space-y-3 border-t border-[var(--line)] pt-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="eyebrow">Held-out check — {best.label}</span>
+            <Badge tone={cmpBest.consistentWithChance ? 'mint' : 'coral'}>
+              {cmpBest.consistentWithChance ? 'Consistent with chance' : 'Outside 95% chance range'}
+            </Badge>
+            <span className="mono text-[11.5px] text-[var(--text-3)]">
+              z = {cmpBest.zScore >= 0 ? '+' : ''}
+              {cmpBest.zScore.toFixed(2)}
+            </span>
+          </div>
+          <p className="text-[12px] text-[var(--text-2)]">
+            Search winner on search window: {best.search.fourHitCount} four-hits, {best.search.threePlusHitCount} 3+ hits, avg{' '}
+            {best.search.avgHits.toFixed(3)}. Live default on the same held-out draws: {live.oos.fourHitCount} four-hits,{' '}
+            {live.oos.threePlusHitCount} 3+ hits, avg {live.oos.avgHits.toFixed(3)}.
+          </p>
+          <ChancePanel metrics={best.oos} compact showNote={false} />
+        </div>
+      ) : null}
+
+      <p className="text-[11.5px] leading-relaxed text-[var(--text-3)]">{report.warning}</p>
+    </div>
+  );
+}
+
+const COVERAGE_LINE_OPTIONS = [1, 2, 3, 5, 7, 10, 12];
+const COVERAGE_LADDER = Array.from({ length: 12 }, (_, index) => coverageChance(index + 1));
+
+function formatOneIn(probability: number): string {
+  if (!Number.isFinite(probability) || probability <= 0) return '—';
+  return `1 in ${Math.round(1 / probability).toLocaleString('en-US')}`;
+}
+
+function CoveragePanel() {
+  const [lines, setLines] = useState(5);
+  const [busy, setBusy] = useState(true);
+  const [coverage, setCoverage] = useState<CoveragePrediction | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setBusy(true);
+    setError(null);
+    api
+      .getCoverage(lines)
+      .then((response) => {
+        if (cancelled) return;
+        if (!response.success || !response.coverage) {
+          setCoverage(null);
+          setError(response.error ?? 'Coverage unavailable');
+        } else {
+          setCoverage(response.coverage);
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setCoverage(null);
+        setError(err instanceof Error ? err.message : 'Coverage unavailable');
+      })
+      .finally(() => {
+        if (!cancelled) setBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [lines]);
+
+  const shownLines = coverage ? coverage.lines.length : lines;
+  const selectedChance = coverageChance(shownLines);
+
+  return (
+    <Card>
+      <PanelHeader
+        title="Coverage mode"
+        subtitle="The same live target as N disjoint lines. Spreading coverage raises the chance of hitting something; it never improves the odds of any single line."
+        right={<Layers size={16} className="text-[var(--text-3)]" />}
+      />
+      <div className="space-y-4 p-5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="eyebrow mr-1">Lines</span>
+          {COVERAGE_LINE_OPTIONS.map((n) => (
+            <Button
+              key={n}
+              size="sm"
+              variant={n === lines ? 'primary' : 'ghost'}
+              onClick={() => setLines(n)}
+              disabled={busy}
+            >
+              {n}
+            </Button>
+          ))}
+          {busy ? <Spinner /> : null}
+        </div>
+
+        {error ? <div className="text-[12.5px] text-[var(--coral)]">{error}</div> : null}
+
+        {coverage ? (
+          <div className="space-y-3">
+            <p className="text-[12px] text-[var(--text-2)]">
+              Target{' '}
+              <span className="mono text-[var(--text)]">
+                {SESSION_LABEL[coverage.drawType].toUpperCase()} {coverage.targetDate}
+              </span>
+              {' · '}Source{' '}
+              <span className="mono text-[var(--text)]">
+                {SESSION_LABEL[coverage.source.drawType].toUpperCase()} {coverage.source.draw_date}
+              </span>
+              {' · '}
+              <span className="text-[var(--text-3)]">
+                {coverage.version} · {coverage.lines.length} line{coverage.lines.length === 1 ? '' : 's'}
+              </span>
+            </p>
+            <div className="card-2 divide-y divide-[var(--line)]">
+              {coverage.lines.map((line, index) => (
+                <div key={index} className="flex flex-wrap items-center gap-3 px-3 py-2.5">
+                  <span className="mono w-14 text-[11px] text-[var(--text-3)]">Line {index + 1}</span>
+                  <Balls main={line.numbers} booster={line.bonus_numbers[0]} size="sm" />
+                  <span className="ml-auto text-[11px] text-[var(--text-3)]">
+                    confidence {line.confidence.toFixed(2)}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <p className="text-[11.5px] leading-relaxed text-[var(--text-3)]">
+              Line 1 is the engine's single live call (highest confidence, unchanged). Lines 2+ are drawn only from
+              numbers not already used above, and every line has its own booster, kept out of its main numbers and
+              never repeated across lines. Prices multiply with the number of lines you actually buy.
+            </p>
+          </div>
+        ) : null}
+
+        <div className="overflow-x-auto">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>Lines</th>
+                <th className="text-right">Any line 2+ main hits</th>
+                <th className="text-right">Any line 3+ main hits</th>
+                <th className="text-right">Any line all 4 main</th>
+                <th className="text-right">Any booster hits</th>
+              </tr>
+            </thead>
+            <tbody>
+              {COVERAGE_LADDER.map((row) => {
+                const active = row.lines === shownLines;
+                return (
+                  <tr key={row.lines} className={active ? '!bg-[var(--surface-2)]' : undefined}>
+                    <td>
+                      <div className="flex items-center gap-2">
+                        <span className="mono">{row.lines}</span>
+                        {active ? <Badge tone="gold">Selected</Badge> : null}
+                      </div>
+                    </td>
+                    <td className="mono text-right">{formatProbability(row.p2Plus)}</td>
+                    <td className="mono text-right">{formatProbability(row.p3Plus)}</td>
+                    <td className="mono text-right">{formatOneIn(row.p4)}</td>
+                    <td className="mono text-right">{formatProbability(row.booster)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        <p className="text-[11.5px] leading-relaxed text-[var(--text-3)]">
+          Exact probabilities for {selectedChance.lines} disjoint line{selectedChance.lines === 1 ? '' : 's'} on a random
+          draw: {formatProbability(selectedChance.p2Plus)} chance of a 2+ hit on at least one line,{' '}
+          {formatProbability(selectedChance.p3Plus)} for a 3+ hit, {formatOneIn(selectedChance.p4)} for all four, and{' '}
+          {formatProbability(selectedChance.booster)} for at least one booster. Expected main hits per line stay at{' '}
+          {selectedChance.expectedHitsPerLine.toFixed(2)} (the same as before), and our trailing-year backtest matched
+          these figures at every line count. Coverage probabilities count main numbers only; boosters are shown
+          separately. This is a coverage tool, not a way to beat the odds.
+        </p>
+      </div>
+    </Card>
+  );
+}
+
+function TailSearchPanel() {
+  const [busy, setBusy] = useState(false);
+  const [report, setReport] = useState<TailSearchReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function run() {
+    setBusy(true);
+    setError(null);
+    try {
+      const response = await api.runFourHitSearch();
+      setReport(response.report);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '4-hit weight search failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card>
+      <PanelHeader
+        title="4+ hit weight search"
+        subtitle="Ranks weight and selection variants by the 4+ hit tail (booster included) on an earlier window, then reports them untouched on later held-out draws"
+        right={<TrendingUp size={16} className="text-[var(--text-3)]" />}
+      />
+      <div className="flex flex-wrap items-center gap-3 p-5">
+        <Button onClick={run} loading={busy}>
+          <Play size={15} /> Run 4+ hit search
+        </Button>
+        <span className="text-[11.5px] text-[var(--text-3)]">
+          Uses the same prediction code path as the live engine. First run takes about a minute; cached until a new draw lands.
+        </span>
+      </div>
+      {error ? <div className="px-5 pb-4 text-[12.5px] text-[var(--coral)]">{error}</div> : null}
+      {report ? <TailSearchResult report={report} /> : null}
+    </Card>
+  );
+}
+
 export default function AdminBacktesting() {
   const [drawType, setDrawType] = useState<DrawType>('lunchtime');
 
@@ -828,6 +1213,10 @@ export default function AdminBacktesting() {
       </div>
 
       <DiagnosticsPanel />
+
+      <TailSearchPanel />
+
+      <CoveragePanel />
     </div>
   );
 }
@@ -853,4 +1242,6 @@ interface SuperHybridSessionMetrics {
   rate2Plus: number;
   rate3Plus: number;
   zeroHitRate: number;
+  twoPlusBonusHits: number;
+  twoPlusBonusHitRate: number;
 }

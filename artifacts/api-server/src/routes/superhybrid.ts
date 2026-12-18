@@ -30,6 +30,11 @@ import {
   getSuperHybridConfig,
   getSuperHybridExtendedConfig,
   getSuperHybridNextPrediction,
+  getSuperHybridCoverage,
+  getSuperHybridPerformance,
+  getTailWeightSearch,
+  generateFlipFlopPrediction,
+  updateSuperHybridWeights,
   runAblationBacktest,
   runWalkForwardValidation as runWalkForwardValidationService,
 } from "../lib/superhybrid-service";
@@ -85,6 +90,37 @@ router.get("/config/extended/:drawType", async (req: Request, res: Response) => 
   }
 });
 
+// Admin-only: replace the live engine weights for both sessions (reversible).
+router.put("/config", requireAdmin, async (req: Request, res: Response) => {
+  const input = req.body?.weights;
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    res.status(400).json({ error: "weights must be an object with all eight component weights" });
+    return;
+  }
+  const weights = {} as SuperHybridWeights;
+  for (const key of SUPERHYBRID_WEIGHT_ORDER) {
+    const value = Number((input as Record<string, unknown>)[key]);
+    if (!Number.isFinite(value) || value < 0) {
+      res.status(400).json({ error: `weights.${key} must be a non-negative number` });
+      return;
+    }
+    weights[key] = value;
+  }
+  if (SUPERHYBRID_WEIGHT_ORDER.every((key) => weights[key] === 0)) {
+    res.status(400).json({ error: "At least one weight must be positive" });
+    return;
+  }
+
+  try {
+    const config = await updateSuperHybridWeights(weights);
+    const outcome = await generateFlipFlopPrediction();
+    res.json({ success: true, config, prediction: outcome });
+  } catch (error) {
+    logger.error({ error }, "SuperHybrid config update failed");
+    res.status(500).json({ success: false, error: "SuperHybrid config update failed" });
+  }
+});
+
 // The live flip-flop prediction: latest actual draw → opposite next draw.
 // Idempotent — repeated calls without a new draw return the identical call.
 router.get("/prediction", async (_req: Request, res: Response) => {
@@ -99,6 +135,50 @@ router.get("/prediction", async (_req: Request, res: Response) => {
   } catch (error) {
     logger.error({ error }, "Failed to build SuperHybrid prediction");
     res.status(500).json({ success: false, error: "Failed to build SuperHybrid prediction" });
+  }
+});
+
+// Public: the same live target as N disjoint, spread-out lines.
+router.get("/coverage", async (req: Request, res: Response) => {
+  try {
+    const requested = req.query.lines === undefined ? 5 : Number(req.query.lines);
+    if (!Number.isFinite(requested)) {
+      res.status(400).json({ error: "lines must be a number between 1 and 12" });
+      return;
+    }
+    const result = await getSuperHybridCoverage(requested);
+    if (!result.ok) {
+      res.json({ success: false, error: result.error });
+      return;
+    }
+    res.json({ success: true, coverage: result.coverage });
+  } catch (error) {
+    logger.error({ error }, "Failed to build SuperHybrid coverage");
+    res.status(500).json({ success: false, error: "Failed to build SuperHybrid coverage" });
+  }
+});
+
+// Public: walk-forward performance of the live engine (cached per dataset
+// state). Dashboard pages combine these raw counts with chance expectations.
+router.get("/performance", async (_req: Request, res: Response) => {
+  try {
+    const performance = await getSuperHybridPerformance();
+    res.json({ success: true, performance });
+  } catch (error) {
+    logger.error({ error }, "Failed to build SuperHybrid performance report");
+    res.status(500).json({ success: false, error: "Failed to build SuperHybrid performance report" });
+  }
+});
+
+// Admin-only: 4-hit tail weight search (search on an older window, report the
+// same candidates on a later held-out window). Diagnostic — writes nothing.
+router.post("/tail-search", requireAdmin, async (_req: Request, res: Response) => {
+  try {
+    const report = await getTailWeightSearch();
+    res.json({ success: true, report });
+  } catch (error) {
+    logger.error({ error }, "4-hit tail weight search failed");
+    res.status(500).json({ success: false, error: "4-hit tail weight search failed" });
   }
 });
 
@@ -184,7 +264,7 @@ router.post("/backtest/latest/:drawType", requireAdmin, async (req: Request, res
       return;
     }
 
-    const report = await runSuperHybridBacktestAsync(draws, { only: drawType, maxTests: 1 });
+    const report = await runSuperHybridBacktestAsync(draws, { only: drawType });
 
     if (report.testedDraws === 0) {
       res.json({ success: true, backtest: null });
@@ -195,7 +275,10 @@ router.post("/backtest/latest/:drawType", requireAdmin, async (req: Request, res
       id: 0,
       drawType,
       completedAt: new Date().toISOString(),
-      testPeriod: { startDate: report.runs[0]?.target_date ?? "", endDate: report.runs[0]?.target_date ?? "" },
+      testPeriod: {
+        startDate: report.runs[0]?.target_date ?? "",
+        endDate: report.runs[report.runs.length - 1]?.target_date ?? "",
+      },
       totalPredictions: report.testedDraws,
       avgHits: report.overall.avgHits,
       bestHits: report.overall.bestHits,
@@ -231,17 +314,20 @@ router.post("/backtest/history/:drawType", requireAdmin, async (req: Request, re
 
     const report = await runSuperHybridBacktestAsync(draws, { only: drawType, maxTests: limit });
 
-    const backtests = report.runs.map((run, idx) => ({
-      id: idx + 1,
-      drawType,
-      completedAt: new Date().toISOString(),
-      testPeriod: { startDate: run.target_date, endDate: run.target_date },
-      totalPredictions: 1,
-      avgHits: run.mainHits,
-      bestHits: run.mainHits,
-      fourHitRate: run.mainHits >= 4 ? 1 : 0,
-      randomBaseline: run.randomHits,
-    }));
+    const backtests = report.runs.map((run, idx) => {
+      const totalHits = run.mainHits + (run.boosterHit ? 1 : 0);
+      return {
+        id: idx + 1,
+        drawType,
+        completedAt: new Date().toISOString(),
+        testPeriod: { startDate: run.target_date, endDate: run.target_date },
+        totalPredictions: 1,
+        avgHits: totalHits,
+        bestHits: totalHits,
+        fourHitRate: totalHits >= 4 ? 1 : 0,
+        randomBaseline: run.randomHits + (run.randomBoosterHit ? 1 : 0),
+      };
+    });
 
     res.json({ success: true, backtests });
   } catch (error) {
@@ -472,7 +558,7 @@ router.get(
             }
           })),
           frozenConfig: {
-            version: report.frozenConfig.version,
+            version: SUPERHYBRID_VERSION,
             weights: report.frozenConfig.weights,
             directionWeights: report.frozenConfig.directionWeights,
             flipFlopStrength: report.frozenConfig.flipFlopStrength,

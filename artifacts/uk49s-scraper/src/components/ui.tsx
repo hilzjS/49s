@@ -280,13 +280,14 @@ export function ProgressBar({
   tone = 'gold',
 }: {
   value: number;
-  tone?: 'gold' | 'mint' | 'sky' | 'violet';
+  tone?: 'gold' | 'mint' | 'sky' | 'violet' | 'coral';
 }) {
   const colors: Record<string, string> = {
     gold: 'var(--gold)',
     mint: 'var(--mint)',
     sky: 'var(--sky)',
     violet: 'var(--violet)',
+    coral: 'var(--coral)',
   };
   return (
     <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--surface-3)]">

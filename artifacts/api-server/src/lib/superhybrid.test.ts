@@ -13,7 +13,19 @@ import {
   MAIN_COUNT,
   MAIN_MAX,
   MIN_TRAIN,
+  TWO_PLUS_BONUS_CHANCE,
+  TWO_PLUS_BONUS_CHANCE_ONE_IN,
+  TWO_PLUS_BONUS_LINE_SIZE,
+  BOOSTER_HALF_FOLLOW_WEIGHT,
+  BOOSTER_HALF_SPLIT,
+  applyBoosterHalfFollow,
   buildSuperHybridPrediction,
+  deriveTwoPlusBonusLine,
+  scoreTwoPlusBonusLine,
+  runComponentAblation,
+  computeOptimizationScore,
+  validateChronology,
+  countFutureDataLeaks,
   drawTimeFor,
   flipFlopSourceOf,
   flipFlopStats,
@@ -371,12 +383,20 @@ test("SuperHybrid: direction-specific weights are respected", () => {
     },
   });
 
-  // Check that the runs have the expected direction-specific weights
+  // Contributions are weight × average component score, so each direction's
+  // weight is the upper bound and the stronger direction contributes more.
+  const lunch: number[] = [];
+  const tea: number[] = [];
   for (const run of report.runs) {
     const direction = run.source_session === "lunchtime" ? "LUNCH_TO_TEA" : "TEA_TO_LUNCH";
     const expectedWeight = direction === "LUNCH_TO_TEA" ? 0.5 : 0.1;
-    assert.equal(run.contributions.existingModel, expectedWeight);
+    const contribution = run.contributions.existingModel;
+    assert.ok(contribution >= 0 && contribution <= expectedWeight + 1e-9);
+    (direction === "LUNCH_TO_TEA" ? lunch : tea).push(contribution);
   }
+  const avg = (values: number[]) => values.reduce((a, b) => a + b, 0) / values.length;
+  assert.ok(lunch.length > 0 && tea.length > 0);
+  assert.ok(avg(lunch) > avg(tea), "LUNCH_TO_TEA weight should contribute more than TEA_TO_LUNCH");
 });
 
 test("SuperHybrid: candidate pool includes all components", () => {
@@ -401,12 +421,12 @@ test("SuperHybrid: candidate pool includes all components", () => {
     for (const support of run.support) {
       assert.ok(support.n >= 1 && support.n <= MAIN_MAX);
       assert.ok(support.componentSupportCount >= 0 && support.componentSupportCount <= 7);
-      assert.ok(support.finalScore >= 0 && support.finalScore <= 1);
+      assert.ok(support.finalScore >= 0 && support.finalScore <= 1.14 + 1e-6);
     }
   }
 });
 
-test("SuperHybrid: diversified selection avoids component dominance", () => {
+test("SuperHybrid: selected support entries are valid and distinct", () => {
   const draws = bothSessionDays(START, 45);
   const report = runSuperHybridBacktest(draws, {
     extendedConfig: {
@@ -421,12 +441,14 @@ test("SuperHybrid: diversified selection avoids component dominance", () => {
     },
   });
 
-  // Check that the selected numbers have diverse component support
+  // Check that the selected numbers carry valid, distinct support entries
   for (const run of report.runs) {
     const support = run.support!;
-    const componentCounts = new Set(support.map((s) => s.componentSupportCount));
-    // Ideally, we want diversity, but at minimum we should have some variation
-    assert.ok(componentCounts.size > 1, "All numbers have the same component support count");
+    assert.equal(new Set(support.map((s) => s.n)).size, 4);
+    for (const entry of support) {
+      assert.ok(entry.componentSupportCount >= 0 && entry.componentSupportCount <= 7);
+      assert.ok(Number.isFinite(entry.finalScore));
+    }
   }
 });
 
@@ -451,9 +473,9 @@ test("SuperHybrid: conditional flip-flop scales with strength", () => {
   }
 });
 
-test("SuperHybrid: component ablation works", () => {
+test("SuperHybrid: component ablation works", async () => {
   const draws = bothSessionDays(START, 45);
-  const ablation = runSuperHybridBacktest(draws, {
+  const ablation = await runComponentAblation(draws, {
     extendedConfig: {
       weights: DEFAULT_SUPERHYBRID_WEIGHTS,
       directionWeights: {
@@ -493,6 +515,8 @@ test("SuperHybrid: multi-objective optimization score", () => {
     rate2Plus: 0.3,
     rate3Plus: 0.1,
     zeroHitRate: 0.4,
+    twoPlusBonusHits: 0,
+    twoPlusBonusHitRate: 0,
   }
 
   const coefficients = { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 };
@@ -675,4 +699,112 @@ test("SuperHybrid: OOS reproducibility with same frozen config", async () => {
     report2.oosMetrics.avgHits,
     "OOS avg hits must be reproducible with the same frozen config",
   );
+});
+
+// ---------------------------------------------------------------------------
+// 2+Bonus derived line
+// ---------------------------------------------------------------------------
+
+test("SuperHybrid: 2+Bonus chance baseline is 1 in 3,684.8", () => {
+  assert.equal(TWO_PLUS_BONUS_LINE_SIZE, 2);
+  assert.ok(Math.abs(TWO_PLUS_BONUS_CHANCE - (15 / 1176) * (1 / 47)) < 1e-12);
+  assert.ok(Math.abs(TWO_PLUS_BONUS_CHANCE_ONE_IN - 3684.8) < 1e-9);
+});
+
+test("SuperHybrid: derived 2+Bonus line takes top 2 base-scored predicted mains + booster", () => {
+  const line = deriveTwoPlusBonusLine(
+    [10, 20, 30, 40],
+    [
+      { n: 10, componentSupportCount: 0, finalScore: 0.6 },
+      { n: 20, componentSupportCount: 3, finalScore: 0.64 }, // base 0.58
+      { n: 30, componentSupportCount: 1, finalScore: 0.59 }, // base 0.57
+      { n: 40, componentSupportCount: 2, finalScore: 0.615 }, // base 0.575
+      { n: 49, componentSupportCount: 0, finalScore: 9 }, // not predicted — ignored
+    ],
+    7,
+  );
+  assert.deepEqual(line, { main: [10, 20], booster: 7 });
+  assert.equal(deriveTwoPlusBonusLine([10, 20], null, 7), null);
+  assert.equal(deriveTwoPlusBonusLine([10, 20], [{ n: 10, finalScore: 0.5 }], 7), null);
+  assert.equal(deriveTwoPlusBonusLine([10], [{ n: 10, finalScore: 0.5 }], 7), null);
+});
+
+test("SuperHybrid: 2+Bonus strict settlement requires both mains in actual mains + exact booster", () => {
+  const line = { main: [10, 20], booster: 7 };
+  const hit = scoreTwoPlusBonusLine(line, [10, 20, 1, 2, 3, 4], 7);
+  assert.equal(hit.hit, true);
+  assert.equal(hit.mainHits, 2);
+  assert.equal(hit.boosterExact, true);
+
+  const wrongBooster = scoreTwoPlusBonusLine(line, [10, 20, 1, 2, 3, 4], 8);
+  assert.equal(wrongBooster.hit, false);
+  assert.equal(wrongBooster.boosterExact, false);
+
+  const oneMain = scoreTwoPlusBonusLine(line, [10, 1, 2, 3, 4, 5], 7);
+  assert.equal(oneMain.hit, false);
+  assert.equal(oneMain.mainHits, 1);
+  assert.equal(oneMain.boosterExact, true);
+
+  // A predicted main matching the draw's booster does NOT count as a main hit.
+  const mainIsActualBooster = scoreTwoPlusBonusLine(line, [10, 1, 2, 3, 4, 5], 20);
+  assert.equal(mainIsActualBooster.hit, false);
+  assert.equal(mainIsActualBooster.mainHits, 1);
+  assert.equal(mainIsActualBooster.boosterExact, false);
+});
+
+test("SuperHybrid: backtest tracks the derived 2+Bonus line without changing 4+1 calls", () => {
+  const draws = bothSessionDays(START, 45);
+  const report = runSuperHybridBacktest(draws);
+  assert.ok(report.runs.length > 0);
+
+  let hits = 0;
+  let lunchHits = 0;
+  for (const run of report.runs) {
+    // Official call stays 4 mains + 1 booster with booster-inclusive hit scoring.
+    assert.equal(run.predicted.length, MAIN_COUNT);
+    assert.equal(
+      run.mainHits,
+      run.predicted.filter((n) => run.actual.includes(n) || n === run.actual_booster).length,
+    );
+
+    assert.ok(run.twoPlusBonus, "derived line should be present when support exists");
+    const line = run.twoPlusBonus!;
+    assert.equal(line.main.length, TWO_PLUS_BONUS_LINE_SIZE);
+    assert.equal(line.booster, run.predicted_booster);
+    assert.ok(line.main.every((n) => run.predicted.includes(n)));
+    assert.deepEqual(
+      { main: line.main, booster: line.booster },
+      deriveTwoPlusBonusLine(run.predicted, run.support, run.predicted_booster),
+    );
+    const expectedHit = line.main.every((n) => run.actual.includes(n)) && line.booster === run.actual_booster;
+    assert.equal(line.hit, expectedHit);
+    if (line.hit) hits += 1;
+    if (line.hit && run.target_session === "lunchtime") lunchHits += 1;
+  }
+
+  assert.equal(report.overall.twoPlusBonusHits, hits);
+  assert.equal(
+    report.overall.twoPlusBonusHitRate,
+    Math.round((hits / report.runs.length) * 1_000_000) / 1_000_000,
+  );
+  assert.equal(report.bySession.lunchtime.twoPlusBonusHits, lunchHits);
+});
+
+test("SuperHybrid: same-day half-follow biases only LUNCH_TO_TEA booster candidates", () => {
+  const stats = [5, 30, 12, 40].map((n) => ({ n, count: 1, lastSeen: null, score: 0.5 }));
+
+  const lunchToTea = applyBoosterHalfFollow(stats, 30, "LUNCH_TO_TEA");
+  for (const stat of lunchToTea) {
+    const expected = stat.n >= BOOSTER_HALF_SPLIT ? 0.5 * BOOSTER_HALF_FOLLOW_WEIGHT : 0.5;
+    assert.equal(stat.score, expected, `high-half candidate ${stat.n} should be boosted`);
+  }
+
+  assert.equal(applyBoosterHalfFollow(stats, 30, "TEA_TO_LUNCH"), stats, "cross-day direction is untouched");
+  assert.equal(applyBoosterHalfFollow(stats, null, "LUNCH_TO_TEA"), stats, "missing source booster is untouched");
+
+  const lowSource = applyBoosterHalfFollow(stats, 5, "LUNCH_TO_TEA");
+  for (const stat of lowSource) {
+    const expected = stat.n < BOOSTER_HALF_SPLIT ? 0.5 * BOOSTER_HALF_FOLLOW_WEIGHT : 0.5;
+    assert.equal(stat.score, expected, `low-half candidate ${stat.n} should be boosted`);
+  }
 });

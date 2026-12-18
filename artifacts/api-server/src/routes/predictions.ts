@@ -8,7 +8,13 @@
 
 import { Router, type IRouter, type Request, type Response } from "express";
 import { db } from "@workspace/db";
-import { getLatestPrediction, getPredictionHistory, getStuckPredictions } from "../lib/prediction-service";
+import {
+  getLatestPrediction,
+  getPredictionHistory,
+  getResolvedPredictionHistory,
+  getStuckPredictions,
+  resolvePendingPredictions,
+} from "../lib/prediction-service";
 import { generateFlipFlopPrediction } from "../lib/superhybrid-service";
 import { updateLatestDraws } from "../lib/ingestion-service";
 import { MAIN_COUNT, userSubscriptions, type DrawType } from "@workspace/db/schema";
@@ -58,6 +64,8 @@ router.post("/generate", async (req: Request, res: Response) => {
   try {
     // Force refresh the latest draws before generating to ensure we have current data
     await updateLatestDraws();
+    // Resolve any prediction whose draw just arrived before generating the next.
+    await resolvePendingPredictions();
     const outcome = await generateFlipFlopPrediction(userId);
     if (!outcome.success) {
       res.status(403).json({ success: false, error: outcome.error ?? "Could not generate prediction." });
@@ -128,6 +136,31 @@ router.get("/history/:drawType", async (req: Request, res: Response) => {
   } catch (error) {
     logger.error({ error, drawType }, "Failed to get prediction history");
     res.status(500).json({ success: false, error: "Failed to get prediction history" });
+  }
+});
+
+// Resolved (past) predictions only — never pending rows. Public surfaces like
+// the landing page read this so the live call can't be seen before its draw.
+router.get("/resolved/:drawType", async (req: Request, res: Response) => {
+  const drawType = String(req.params.drawType);
+  if (!validDrawType(drawType)) {
+    res.status(400).json({ error: "drawType must be 'lunchtime' or 'teatime'" });
+    return;
+  }
+
+  const limit = Math.min(Math.max(parseInt(String(req.query.limit ?? "5"), 10) || 5, 1), 20);
+
+  try {
+    const predictions = await getResolvedPredictionHistory(drawType, limit);
+    res.json({
+      success: true,
+      count: predictions.length,
+      lineSize: MAIN_COUNT,
+      predictions: predictions.map((p) => ({ ...p, warning: WARNING })),
+    });
+  } catch (error) {
+    logger.error({ error, drawType }, "Failed to get resolved predictions");
+    res.status(500).json({ success: false, error: "Failed to get resolved predictions" });
   }
 });
 

@@ -11,9 +11,11 @@ import {
   TrendingUp,
   AlertTriangle,
 } from 'lucide-react';
-import { api, backtestApi, type DrawType, type Prediction } from '@/lib/api';
+import { api, type DrawType, type Prediction } from '@/lib/api';
 import { useAsync, formatDate, formatDateTime, greeting, type AsyncState } from '@/lib/useAsync';
 import { useAuth } from '@/lib/auth';
+import { CHANCE, compareToChance } from '@/lib/stats';
+import { ChancePanel } from '@/components/ChancePanel';
 import {
   Badge,
   Balls,
@@ -31,6 +33,11 @@ interface PredictionResponse {
   prediction: Prediction;
 }
 
+/** Hits include the booster: every pick (4 main + booster) counts vs all 7 drawn balls. */
+function totalHits(p: { mainHits: number | null; boosterHit: boolean | null }): number {
+  return (p.mainHits ?? 0) + (p.boosterHit ? 1 : 0);
+}
+
 function SessionPanel({
   drawType,
   icon,
@@ -41,7 +48,7 @@ function SessionPanel({
   state: AsyncState<PredictionResponse>;
 }) {
   const label = drawType === 'lunchtime' ? 'Lunchtime' : 'Teatime';
-  const time = drawType === 'lunchtime' ? '13:00' : '18:45';
+  const time = drawType === 'lunchtime' ? '12:30' : '17:49';
 
   if (state.loading) {
     return (
@@ -89,7 +96,7 @@ function SessionPanel({
           </div>
         </div>
         <Badge tone={pending ? 'neutral' : 'mint'}>
-          {pending ? 'Pending draw' : `${prediction.mainHits ?? 0} hits`}
+          {pending ? 'Pending draw' : `${totalHits(prediction)} hits`}
         </Badge>
       </div>
 
@@ -152,11 +159,12 @@ export default function Home() {
   const tea = useAsync(() => api.getLatestPrediction('teatime'), []);
   const lunchDraws = useAsync(() => api.getLatestDraws('lunchtime', 4), []);
   const teaDraws = useAsync(() => api.getLatestDraws('teatime', 4), []);
-  const backtest = useAsync(() => backtestApi.getBacktestLatest('lunchtime'), []);
+  const performance = useAsync(() => api.getSuperHybridPerformance(), []);
   const history = useAsync(() => api.getPredictionHistory('lunchtime', 5), []);
   const stuck = useAsync(() => api.getStuckPredictions(), []);
 
-  const bt = backtest.data?.backtest;
+  const overall = performance.data?.performance.overall ?? null;
+  const cmp = compareToChance(overall);
 
   // Keep the "Awaiting draw" cards current: while the page is open, poll quietly
   // every minute so a newly published result flips them to their hits without a
@@ -234,27 +242,54 @@ export default function Home() {
 
       <div className="grid gap-4 lg:grid-cols-3">
         <StatCard
-          label="Avg main hits"
-          value={bt ? bt.avgHits.toFixed(2) : '—'}
-          hint={bt ? `${bt.totalPredictions} backtested draws` : 'No backtest yet'}
+          label="Avg hits (incl. booster)"
+          value={cmp ? cmp.avgHits.toFixed(3) : '—'}
+          hint={
+            cmp
+              ? `95% CI ${cmp.avgHitsCi95[0].toFixed(3)}–${cmp.avgHitsCi95[1].toFixed(3)} · ${cmp.testedDraws} walk-forward draws`
+              : 'No walk-forward data yet'
+          }
           icon={<TrendingUp size={17} />}
           tone="mint"
         />
         <StatCard
           label="Best line"
-          value={bt ? `${bt.bestHits}` : '—'}
-          hint="Most matches in a single line"
+          value={overall ? `${overall.bestHits}` : '—'}
+          hint="Most matches (main + booster) in a single line"
           icon={<Target size={17} />}
           tone="gold"
         />
         <StatCard
-          label="Random baseline"
-          value={bt ? bt.randomBaseline.toFixed(2) : '—'}
-          hint="Expected matches per line by chance"
+          label="Expected by chance"
+          value={CHANCE.expectedAvgHits.toFixed(3)}
+          hint={
+            cmp
+              ? `95% range ${cmp.chanceAvgHitsBand95[0].toFixed(3)}–${cmp.chanceAvgHitsBand95[1].toFixed(3)} for a random line`
+              : `A random line averages ${CHANCE.expectedAvgHits.toFixed(3)} hits (main + booster)`
+          }
           icon={<Sparkles size={17} />}
           tone="sky"
         />
       </div>
+
+      <Card>
+        <PanelHeader
+          title="Hit probabilities & confidence"
+          subtitle="Walk-forward performance of the live engine vs pure chance"
+          right={<TrendingUp size={16} className="text-[var(--text-3)]" />}
+        />
+        {performance.loading ? (
+          <Spinner label="Measuring walk-forward performance…" />
+        ) : performance.error ? (
+          <p className="px-5 py-4 text-[12.5px] text-[var(--coral)]">{performance.error}</p>
+        ) : !overall ? (
+          <EmptyState title="No performance data yet" description="Walk-forward results appear once draws are recorded." />
+        ) : (
+          <div className="p-5">
+            <ChancePanel metrics={overall} />
+          </div>
+        )}
+      </Card>
 
       <div className="grid gap-4 lg:grid-cols-3">
         <Card className="lg:col-span-2">
@@ -280,8 +315,8 @@ export default function Home() {
                     <p className="text-[11px] text-[var(--text-3)]">Engine line</p>
                   </div>
                   <Balls main={p.predictedMain} booster={p.predictedBooster} size="sm" />
-                  <Badge tone={p.mainHits == null ? 'neutral' : p.mainHits >= 2 ? 'mint' : 'neutral'}>
-                    {p.mainHits == null ? 'Pending' : `${p.mainHits} hits`}
+                  <Badge tone={p.mainHits == null ? 'neutral' : totalHits(p) >= 2 ? 'mint' : 'neutral'}>
+                    {p.mainHits == null ? 'Pending' : `${totalHits(p)} hits`}
                   </Badge>
                 </div>
               ))}

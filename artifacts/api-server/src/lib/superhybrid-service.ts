@@ -36,6 +36,12 @@ import {
   flipFlopStats,
   computeFlipFlopStrength,
   runSuperHybridBacktestAsync,
+  runTailWeightSearch,
+  buildSuperHybridPrediction,
+  buildSuperHybridCoveragePrediction,
+  deriveTwoPlusBonusLine,
+  addDaysIso,
+  MIN_TRAIN,
   type Direction,
   type DrawType,
   type SessionDraw,
@@ -44,12 +50,15 @@ import {
   type SuperHybridExtendedConfig,
   type DEFAULT_EXTENDED_CONFIG,
   type SuperHybridRun,
+  type TwoPlusBonusLine,
   type AblationConfig,
   type AblationReport,
+  type SessionMetrics,
+  type TailSearchReport,
+  type Uk49sDraw,
   type WalkForwardReport,
 } from "@workspace/db/schema";
-import { superHybridPrediction } from "./super-hybrid-algorithm";
-import { and, eq, gte } from "drizzle-orm";
+import { and, eq, gte, sql } from "drizzle-orm";
 import { getPredictionInfo, matchPredictionWithResult, type PredictionInfo } from "./prediction-service";
 import { logger } from "./logger";
 
@@ -73,6 +82,10 @@ export interface SuperHybridLivePrediction {
   bonus_numbers: number[];
   confidence: number;
   contributions: SuperHybridWeights;
+  /** Per-number component support for the selected numbers. */
+  support?: SuperHybridPrediction["support"];
+  /** Derived 2+Bonus line: top 2 scored mains + the same booster. */
+  twoPlusBonus?: TwoPlusBonusLine | null;
   version: string;
   modelConfigId: number | null;
   /** Ready-made admin caption, e.g. "Predicting TEA — Source: LUNCH 2026-10-01". */
@@ -85,6 +98,14 @@ export interface SuperHybridLivePrediction {
 
 const SESSION_LABEL: Record<DrawType, string> = { lunchtime: "LUNCH", teatime: "TEA" };
 
+/**
+ * Marks prediction rows produced by `buildSuperHybridPrediction` — the same
+ * function the walk-forward backtest scores. Pending flip-flop rows without
+ * this marker were written by the retired simple algorithm and are corrected
+ * in place on the next cycle.
+ */
+const SUPERHYBRID_ENGINE = "superhybrid-engine-v1";
+
 // ---------------------------------------------------------------------------
 // Free plan prediction limit enforcement
 // ---------------------------------------------------------------------------
@@ -95,13 +116,21 @@ const FREE_PLAN_MAX_PREDICTIONS_PER_WEEK = 2;
 /**
  * Returns the user's current plan from the subscriptions table.
  * Unknown users are treated as Free by default.
- * Admin users (specified in ADMIN_USER_IDS env var) have Pro access.
+ * Admins (role `admin` in profiles, or listed in ADMIN_USER_IDS) are premium.
  */
 async function getUserPlan(userId: string): Promise<"free" | "pro" | "vip"> {
   // Check if user is an admin via environment variable
   const adminUserIds = process.env.ADMIN_USER_IDS?.split(',').map(id => id.trim()) || [];
   if (adminUserIds.includes(userId)) {
-    return "pro";
+    return "vip";
+  }
+
+  // Admins are always premium, regardless of the stored plan.
+  try {
+    const adminRow = await db.execute(sql`select role from profiles where id::text = ${userId} limit 1`);
+    if ((adminRow.rows as { role?: string }[])[0]?.role === "admin") return "vip";
+  } catch {
+    // profiles unavailable → fall back to the stored subscription below.
   }
 
   const row = await db
@@ -358,6 +387,47 @@ export async function getSuperHybridExtendedConfig(drawType: DrawType): Promise<
 }
 
 /**
+ * Replaces the live engine weights for both sessions (admin-initiated only).
+ * Clears the cached walk-forward report and re-warms it with the new weights.
+ */
+export async function updateSuperHybridWeights(
+  weights: SuperHybridWeights,
+): Promise<{ lunchtime: SuperHybridConfig; teatime: SuperHybridConfig }> {
+  for (const drawType of ["lunchtime", "teatime"] as DrawType[]) {
+    await getSuperHybridConfig(drawType);
+    const row = await readRow(drawType);
+    if (!row) continue;
+    let description: Record<string, unknown> = {};
+    if (row.description) {
+      try {
+        const parsed = JSON.parse(row.description);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          description = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // start from a fresh description
+      }
+    }
+    description.weights = weights;
+    if (description.directionWeights) {
+      description.directionWeights = { LUNCH_TO_TEA: weights, TEA_TO_LUNCH: weights };
+    }
+    await db
+      .update(uk49sModelConfigs)
+      .set({ ...weightsToColumns(weights), description: JSON.stringify(description), updatedAt: new Date() })
+      .where(eq(uk49sModelConfigs.id, row.id));
+  }
+  performanceCache = null;
+  coverageCache = null;
+  warmSuperHybridPerformance();
+  const [lunchtime, teatime] = await Promise.all([
+    getSuperHybridConfig("lunchtime"),
+    getSuperHybridConfig("teatime"),
+  ]);
+  return { lunchtime, teatime };
+}
+
+/**
  * The single live flip-flop prediction. The chronologically latest actual draw
  * is resolved from the database first; its session determines the opposite
  * target session and the next valid target date. The requested target is never
@@ -379,29 +449,21 @@ export async function getSuperHybridNextPrediction(): Promise<
   // Only draws strictly before the target are eligible, exactly like the backtest.
   const before = allAsc.filter((draw) => `${draw.draw_date}T${draw.draw_time}` < targetKey);
 
-  // Convert draws to format expected by superHybridPrediction: number[][]
-  // Each draw should contain all numbers (6 main + 1 booster for UK49s)
-  const historicalDraws = before.map(draw => [
-    draw.mainNumber1,
-    draw.mainNumber2,
-    draw.mainNumber3,
-    draw.mainNumber4,
-    draw.mainNumber5,
-    draw.mainNumber6,
-    draw.boosterBall
-  ]);
+  // Same engine and weights as the walk-forward backtest (single code path).
+  const config = await getSuperHybridConfig(targetType);
+  const prediction = buildSuperHybridPrediction({
+    before,
+    targetType,
+    targetDate,
+    weights: config.weights,
+  });
 
-  // Use the new Super Hybrid algorithm
-  const result = superHybridPrediction(historicalDraws, 4, 49);
-  const best4 = result.best_4;
-  const booster = result.booster;
-
-  if (best4.length < 4) {
+  if (!prediction || prediction.numbers.length < 4 || prediction.bonus_numbers.length === 0) {
     const hasSourceHistory = before.some((draw) => draw.drawType === oppositeSession(targetType));
     return {
       ok: false,
       error: hasSourceHistory
-        ? `Not enough history to build a ${SESSION_LABEL[targetType]} prediction (need at least 5 prior draws).`
+        ? `Not enough history to build a ${SESSION_LABEL[targetType]} prediction (need at least ${MIN_TRAIN} prior draws).`
         : `No previous ${SESSION_LABEL[oppositeSession(targetType)]} history available for ${SESSION_LABEL[targetType]} prediction.`,
     };
   }
@@ -411,13 +473,19 @@ export async function getSuperHybridNextPrediction(): Promise<
     prediction: {
       drawType: targetType,
       targetDate,
-      source: { drawType: source.drawType, draw_date: source.draw_date, draw_time: source.draw_time, numbers: source.numbers, bonus_numbers: source.bonus_numbers },
-      numbers: best4,
-      bonus_numbers: [booster],
-      confidence: 0.5,
-      contributions: DEFAULT_SUPERHYBRID_WEIGHTS,
-      version: SUPERHYBRID_VERSION,
-      modelConfigId: null,
+      source: prediction.source,
+      numbers: prediction.numbers,
+      bonus_numbers: prediction.bonus_numbers,
+      confidence: prediction.confidence,
+      contributions: prediction.contributions,
+      support: prediction.support,
+      twoPlusBonus: deriveTwoPlusBonusLine(
+        prediction.numbers,
+        prediction.support,
+        prediction.bonus_numbers[0],
+      ),
+      version: config.version,
+      modelConfigId: config.id,
       sourceLabel: `Predicting ${SESSION_LABEL[targetType]} — Source: ${SESSION_LABEL[source.drawType]} ${source.draw_date}`,
       cycle: {
         sourceSession: source.drawType,
@@ -427,6 +495,98 @@ export async function getSuperHybridNextPrediction(): Promise<
       },
       cycleKey: `${targetDate}|${targetType}`,
     },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Coverage mode: N disjoint lines for the same target
+// ---------------------------------------------------------------------------
+
+/** 12 disjoint lines use 48 of the 49 numbers; a 13th is impossible. */
+export const COVERAGE_MAX_LINES = 12;
+let coverageCache: { key: string; coverage: SuperHybridCoverage } | null = null;
+
+export interface SuperHybridCoverageLine {
+  numbers: number[];
+  bonus_numbers: number[];
+  confidence: number;
+}
+
+export interface SuperHybridCoverage {
+  drawType: DrawType;
+  targetDate: string;
+  source: SuperHybridPrediction["source"];
+  weights: SuperHybridWeights;
+  version: string;
+  modelConfigId: number | null;
+  sourceLabel: string;
+  cycleKey: string;
+  lines: SuperHybridCoverageLine[];
+}
+
+/**
+ * The live flip-flop target as N spread-out lines. Each line has the same
+ * per-line odds as the single call; lines are disjoint so more lines is the
+ * only honest way to raise the chance of at least one good hit.
+ */
+export async function getSuperHybridCoverage(
+  requestedLines: number,
+): Promise<{ ok: true; coverage: SuperHybridCoverage } | { ok: false; error: string }> {
+  const parsed = Number.isFinite(requestedLines) ? Math.floor(requestedLines) : 1;
+  const lines = Math.max(1, Math.min(COVERAGE_MAX_LINES, parsed || 1));
+
+  // Lines are prefix-consistent (line k only depends on lines before it), so
+  // cache the full 12-line set per dataset state and slice to the request.
+  const state = await datasetState();
+  let full = coverageCache && coverageCache.key === state.key ? coverageCache.coverage : null;
+
+  if (!full) {
+    const draws = await db.select().from(uk49sDraws);
+    if (draws.length === 0) return { ok: false, error: "No draws are recorded yet." };
+    const allAsc = sortChronological(toSessionDraws(draws));
+    const source = latestCompletedDraw(allAsc);
+    if (!source) return { ok: false, error: "No draws are recorded yet." };
+
+    const { targetType, targetDate } = flipFlopTargetOf(source);
+    const targetKey = `${targetDate}T${drawTimeFor(targetType)}`;
+    const before = allAsc.filter((draw) => `${draw.draw_date}T${draw.draw_time}` < targetKey);
+
+    const config = await getSuperHybridConfig(targetType);
+    const predictions = buildSuperHybridCoveragePrediction({
+      before,
+      targetType,
+      targetDate,
+      weights: config.weights,
+      lines: COVERAGE_MAX_LINES,
+    });
+    if (predictions.length === 0) {
+      return {
+        ok: false,
+        error: `Not enough history to build a ${SESSION_LABEL[targetType]} coverage set (need at least ${MIN_TRAIN} prior draws).`,
+      };
+    }
+
+    full = {
+      drawType: targetType,
+      targetDate,
+      source: predictions[0].source,
+      weights: config.weights,
+      version: config.version,
+      modelConfigId: config.id,
+      sourceLabel: `Predicting ${SESSION_LABEL[targetType]} — Source: ${SESSION_LABEL[source.drawType]} ${source.draw_date}`,
+      cycleKey: `${targetDate}|${targetType}`,
+      lines: predictions.map((p) => ({
+        numbers: p.numbers,
+        bonus_numbers: p.bonus_numbers,
+        confidence: p.confidence,
+      })),
+    };
+    coverageCache = { key: state.key, coverage: full };
+  }
+
+  return {
+    ok: true,
+    coverage: { ...full, lines: full.lines.slice(0, lines) },
   };
 }
 
@@ -442,6 +602,33 @@ function isFlipFlopRow(componentScores: string | null): boolean {
   } catch {
     return false;
   }
+}
+
+/** Whether a stored flip-flop row was produced by the real engine. */
+function isEngineRow(componentScores: string | null): boolean {
+  if (!componentScores) return false;
+  try {
+    return (JSON.parse(componentScores) as { engine?: string }).engine === SUPERHYBRID_ENGINE;
+  } catch {
+    return false;
+  }
+}
+
+/** Weights recorded on a stored engine row, if any. */
+function storedWeights(componentScores: string | null): Partial<SuperHybridWeights> | null {
+  if (!componentScores) return null;
+  try {
+    return (JSON.parse(componentScores) as { weights?: Partial<SuperHybridWeights> }).weights ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function sameWeights(a: Partial<SuperHybridWeights> | null, b: SuperHybridWeights): boolean {
+  if (!a) return false;
+  return SUPERHYBRID_WEIGHT_ORDER.every(
+    (key) => typeof a[key] === "number" && Math.abs((a[key] as number) - b[key]) < 1e-9,
+  );
 }
 
 /**
@@ -467,7 +654,9 @@ async function removePrematurePendingPredictions(allAsc: SessionDraw[]): Promise
   const premature = pending.filter((p) => {
     // Teatime on date D needs that day's Lunchtime; Lunchtime on date D needs
     // the previous day's Teatime.
-    const { sourceType, sourceDate } = flipFlopSourceOf(p.drawType.trim(), p.predictionDate.trim());
+    const rawDrawType = p.drawType.trim();
+    if (rawDrawType !== "lunchtime" && rawDrawType !== "teatime") return false;
+    const { sourceType, sourceDate } = flipFlopSourceOf(rawDrawType, p.predictionDate.trim());
     return !recorded.has(`${sourceDate.trim()}|${sourceType.trim()}`);
   });
 
@@ -551,35 +740,39 @@ export async function generateFlipFlopPrediction(userId?: string): Promise<FlipF
   const before = allAsc.filter((draw) => `${draw.draw_date}T${draw.draw_time}` < targetKey);
 
   const existing = await db
-    .select({ id: uk49sPredictions.id, componentScores: uk49sPredictions.componentScores })
+    .select({
+      id: uk49sPredictions.id,
+      componentScores: uk49sPredictions.componentScores,
+      status: uk49sPredictions.status,
+      predictedMain1: uk49sPredictions.predictedMain1,
+      predictedMain2: uk49sPredictions.predictedMain2,
+      predictedMain3: uk49sPredictions.predictedMain3,
+      predictedMain4: uk49sPredictions.predictedMain4,
+      predictedBooster: uk49sPredictions.predictedBooster,
+    })
     .from(uk49sPredictions)
     .where(and(eq(uk49sPredictions.predictionDate, targetDate), eq(uk49sPredictions.drawType, targetType)))
     .limit(1);
 
-  // Convert draws to format expected by superHybridPrediction: number[][]
-  // Each draw should contain all numbers (6 main + 1 booster for UK49s)
-  const historicalDraws = before.map(draw => [
-    draw.mainNumber1,
-    draw.mainNumber2,
-    draw.mainNumber3,
-    draw.mainNumber4,
-    draw.mainNumber5,
-    draw.mainNumber6,
-    draw.boosterBall
-  ]);
+  // Build the call with the same pure function the walk-forward backtest
+  // scores, using the SuperHybrid config's weights.
+  const config = await getSuperHybridConfig(targetType);
+  const prediction = buildSuperHybridPrediction({
+    before,
+    targetType,
+    targetDate,
+    weights: config.weights,
+  });
+  const best4 = prediction?.numbers ?? [];
+  const booster = prediction?.bonus_numbers[0];
 
-  // Use the new Super Hybrid algorithm
-  const result = superHybridPrediction(historicalDraws, 4, 49);
-  const best4 = result.best_4;
-  const booster = result.booster;
-
-  if (best4.length < 4) {
+  if (!prediction || best4.length < 4 || booster === undefined) {
     return {
       ...base,
       target,
       source: sourceRef,
       removedPremature,
-      error: `Not enough history to build the ${targetType} flip-flop call (need at least 5 prior draws).`,
+      error: `Not enough history to build the ${targetType} flip-flop call (need at least ${MIN_TRAIN} prior draws).`,
     };
   }
 
@@ -591,53 +784,60 @@ export async function generateFlipFlopPrediction(userId?: string): Promise<FlipF
     predictedMain3: best4[2],
     predictedMain4: best4[3],
     predictedBooster: booster,
-    modelConfigId: null,
+    modelConfigId: config.id,
     trainingCutoff: source.draw_date,
     componentScores: JSON.stringify({
       strategy: SUPERHYBRID_STRATEGY,
-      version: SUPERHYBRID_VERSION,
+      engine: SUPERHYBRID_ENGINE,
+      version: config.version,
       source: sourceRef,
-      weights: DEFAULT_SUPERHYBRID_WEIGHTS,
-      confidence: 0.5,
-      extendedConfig: {
-        directionWeights: {
-          LUNCH_TO_TEA: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
-          TEA_TO_LUNCH: { ...DEFAULT_SUPERHYBRID_WEIGHTS },
-        },
-        flipFlopStrength: 1.0,
-        enableFlipFlop: true,
-        optimizationScore: { bonus2: 0.5, bonus3: 1.0, bonus4: 2.0, penalty0: 0.3 },
-      },
+      weights: config.weights,
+      contributions: prediction.contributions,
+      confidence: prediction.confidence,
+      support: prediction.support,
     }),
-    overallScore: 0.5,
+    overallScore: prediction.confidence,
     status: "pending" as const,
     updatedAt: new Date(),
     ...(userId ? { userId } : {}),
   };
 
   if (existing.length > 0) {
-    const id = existing[0].id;
-    if (isFlipFlopRow(existing[0].componentScores)) {
-      // Already the correct flip-flop call for this target — leave it untouched.
-      return {
-        success: true,
-        created: false,
-        target,
-        source: sourceRef,
-        prediction: await getPredictionInfo(id),
-        removedPremature,
-      };
+    const row = existing[0];
+    if (isFlipFlopRow(row.componentScores)) {
+      const stalePendingEngine =
+        row.status === "pending" &&
+        isEngineRow(row.componentScores) &&
+        (!sameWeights(storedWeights(row.componentScores), config.weights) ||
+          row.predictedMain1 !== values.predictedMain1 ||
+          row.predictedMain2 !== values.predictedMain2 ||
+          row.predictedMain3 !== values.predictedMain3 ||
+          row.predictedMain4 !== values.predictedMain4 ||
+          row.predictedBooster !== values.predictedBooster);
+      // Up-to-date engine calls and historical (matched) rows are never rewritten.
+      if (!stalePendingEngine && (isEngineRow(row.componentScores) || row.status !== "pending")) {
+        return {
+          success: true,
+          created: false,
+          target,
+          source: sourceRef,
+          prediction: await getPredictionInfo(row.id),
+          removedPremature,
+        };
+      }
+      // A pending row from the retired simple algorithm, or an engine row built
+      // with previous weights, is corrected in place below.
     }
     // A legacy (same-session) row sat on this target — correct it in place so the
     // live call is always the flip-flop prediction.
-    await db.update(uk49sPredictions).set(values).where(eq(uk49sPredictions.id, id));
-    await matchPredictionWithResult(id);
+    await db.update(uk49sPredictions).set(values).where(eq(uk49sPredictions.id, row.id));
+    await matchPredictionWithResult(row.id);
     return {
       success: true,
       created: true,
       target,
       source: sourceRef,
-      prediction: await getPredictionInfo(id),
+      prediction: await getPredictionInfo(row.id),
       removedPremature,
     };
   }
@@ -699,4 +899,118 @@ export async function runWalkForwardValidation(
 ): Promise<WalkForwardReport> {
   const { runWalkForwardValidation: runWFV } = await import("@workspace/db/schema");
   return runWFV(draws, options);
+}
+
+// ---------------------------------------------------------------------------
+// Public walk-forward performance (same engine and weights as the live call)
+// ---------------------------------------------------------------------------
+
+export interface SuperHybridPerformanceReport {
+  strategy: string;
+  version: string;
+  modelConfigId: number | null;
+  weights: SuperHybridWeights;
+  generatedAt: string;
+  window: {
+    startDate: string | null;
+    endDate: string | null;
+    testedDraws: number;
+  };
+  overall: SessionMetrics;
+  bySession: { lunchtime: SessionMetrics; teatime: SessionMetrics };
+}
+
+let performanceCache: { key: string; promise: Promise<SuperHybridPerformanceReport> } | null = null;
+
+/** Trailing evaluation window for the public performance report. */
+const PERFORMANCE_WINDOW_DAYS = 365;
+
+/** Cheap fingerprint of the draw table: changes whenever any draw is added or edited. */
+async function datasetState(): Promise<{ key: string; latestDate: string | null }> {
+  const [row] = await db
+    .select({
+      total: sql<number>`count(*)::int`,
+      latestDate: sql<string | null>`max(${uk49sDraws.drawDate})`,
+      latestChange: sql<string | null>`max(${uk49sDraws.updatedAt})::text`,
+    })
+    .from(uk49sDraws);
+  return {
+    key: `${row?.total ?? 0}|${row?.latestDate ?? ""}|${row?.latestChange ?? ""}`,
+    latestDate: row?.latestDate ?? null,
+  };
+}
+
+/**
+ * Walk-forward performance of the live engine, cached per dataset state. Uses
+ * `runSuperHybridBacktestAsync` with the SuperHybrid config's weights — the
+ * same engine and weights as the live flip-flop call — so reported metrics and
+ * live predictions come from one code path. Scores the trailing 365 days (each
+ * target still trains on the full history before it) and recomputes when a new
+ * draw lands.
+ */
+export async function getSuperHybridPerformance(): Promise<SuperHybridPerformanceReport> {
+  const state = await datasetState();
+  if (performanceCache && performanceCache.key === state.key) return performanceCache.promise;
+
+  const startDate = state.latestDate ? addDaysIso(state.latestDate, -PERFORMANCE_WINDOW_DAYS) : undefined;
+  const promise = (async (): Promise<SuperHybridPerformanceReport> => {
+    const [draws, config] = await Promise.all([
+      db.select().from(uk49sDraws),
+      getSuperHybridConfig("lunchtime"),
+    ]);
+    const report = await runSuperHybridBacktestAsync(draws, { weights: config.weights, startDate });
+    return {
+      strategy: report.strategy,
+      version: report.version,
+      modelConfigId: config.id,
+      weights: report.weights,
+      generatedAt: new Date().toISOString(),
+      window: {
+        startDate: report.runs.length ? report.runs[0].target_date : null,
+        endDate: report.runs.length ? report.runs[report.runs.length - 1].target_date : null,
+        testedDraws: report.testedDraws,
+      },
+      overall: report.overall,
+      bySession: report.bySession,
+    };
+  })();
+
+  performanceCache = { key: state.key, promise };
+  promise.catch(() => {
+    if (performanceCache?.key === state.key) performanceCache = null;
+  });
+  return promise;
+}
+
+/** Starts the (slow) walk-forward report in the background; no-op when cached. */
+export function warmSuperHybridPerformance(): void {
+  void getSuperHybridPerformance().catch((error: unknown) => {
+    logger.error({ error }, "SuperHybrid performance warm-up failed");
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 4-hit tail weight search (admin, diagnostic only)
+// ---------------------------------------------------------------------------
+
+let tailSearchCache: { key: string; promise: Promise<TailSearchReport> } | null = null;
+
+/**
+ * Runs the 4-hit tail weight search over the full draw history and caches the
+ * report per dataset state. Diagnostic only: no config or prediction is written.
+ */
+export async function getTailWeightSearch(): Promise<TailSearchReport> {
+  const state = await datasetState();
+  if (tailSearchCache && tailSearchCache.key === state.key) return tailSearchCache.promise;
+
+  const promise = (async () => {
+    const draws = await db.select().from(uk49sDraws);
+    return runTailWeightSearch(draws);
+  })();
+
+  tailSearchCache = { key: state.key, promise };
+  promise.catch(() => {
+    if (tailSearchCache?.key === state.key) tailSearchCache = null;
+  });
+  return promise;
 }

@@ -2,6 +2,7 @@ import app from "./app";
 import { pool } from "@workspace/db";
 import { logger } from "./lib/logger";
 import { runDailyPredictionUpdate, runDrawCheck } from "./lib/auto-predictions";
+import { warmSuperHybridPerformance } from "./lib/superhybrid-service";
 import { purgeLegacyEngineData } from "./lib/purge-legacy";
 
 function resolvePortFromArgv(): string | undefined {
@@ -110,6 +111,7 @@ app.listen(port, (err) => {
 
   logger.info({ port }, "Server listening");
   void verifyDatabaseConnection().then(() => purgeLegacyEngineData());
+  warmSuperHybridPerformance();
 
   // Automatic results refresh + prediction generation for the upcoming draw.
   const autoUpdate = setInterval(safeAutoUpdate, AUTO_UPDATE_INTERVAL_MS);

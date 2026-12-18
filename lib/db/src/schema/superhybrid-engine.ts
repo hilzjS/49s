@@ -80,6 +80,29 @@ export const SUPERHYBRID_MAX_TESTS = 1500;
 /** Score sharpening curve (reuses the engine's "power" convention). */
 export const SUPERHYBRID_SHARPEN = 2.2;
 
+/**
+ * Same-day Lunch→Tea booster half-follow, measured on the full draw history:
+ * 52.40% of Teatime boosters share their day's Lunchtime booster high/low half
+ * (50.02% by chance, p≈0.002, driven by high boosters). Applied only to
+ * LUNCH_TO_TEA booster picks, as a small multiplicative weight on same-half
+ * candidates — the cross-day TEA→LUNCH direction shows no such effect.
+ */
+export const BOOSTER_HALF_SPLIT = 25; // low 1-24, high 25-49
+export const BOOSTER_HALF_FOLLOW_WEIGHT = 1.05;
+
+/** Per-component bonus added to `finalScore` in `buildCandidatePool`. */
+const SUPPORT_BONUS_PER_COMPONENT = 0.02;
+
+/** The derived 2+Bonus line picks this many of the engine's predicted mains. */
+export const TWO_PLUS_BONUS_LINE_SIZE = 2;
+
+/**
+ * Exact chance of one chosen 2-number line plus its booster:
+ * C(6,2) / C(49,2) × 1/47 = 15/1176 × 1/47 = 1 in 3,684.8.
+ */
+export const TWO_PLUS_BONUS_CHANCE = (15 / 1176) * (1 / 47);
+export const TWO_PLUS_BONUS_CHANCE_ONE_IN = 1 / TWO_PLUS_BONUS_CHANCE;
+
 // ---------------------------------------------------------------------------
 // Weight types
 // ---------------------------------------------------------------------------
@@ -197,6 +220,25 @@ export function weightsForDirection(
 /** Determines the direction from source and target sessions. */
 export function directionOf(sourceType: DrawType, targetType: DrawType): Direction {
   return sourceType === "lunchtime" ? "LUNCH_TO_TEA" : "TEA_TO_LUNCH";
+}
+
+/**
+ * Applies the measured same-day half-follow bias to booster candidates.
+ * Only LUNCH_TO_TEA picks are biased: candidates in the source booster's
+ * high/low half get a small score multiplier, everything else is untouched.
+ */
+export function applyBoosterHalfFollow(
+  stats: NumberStat[],
+  sourceBooster: number | null | undefined,
+  direction: Direction,
+): NumberStat[] {
+  if (direction !== "LUNCH_TO_TEA" || sourceBooster == null) return stats;
+  const sourceHigh = sourceBooster >= BOOSTER_HALF_SPLIT;
+  return stats.map((stat) => ({
+    ...stat,
+    score:
+      stat.score * ((stat.n >= BOOSTER_HALF_SPLIT) === sourceHigh ? BOOSTER_HALF_FOLLOW_WEIGHT : 1),
+  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -631,7 +673,7 @@ export function buildCandidatePool(
     // Support bonus: numbers backed by multiple independent components get a
     // small boost, but a single high-scoring component cannot overwhelm
     // strong multi-component consensus.
-    const supportBonus = supportCount * 0.02;
+    const supportBonus = supportCount * SUPPORT_BONUS_PER_COMPONENT;
     finalScore += supportBonus;
 
     pool.push({
@@ -796,20 +838,28 @@ export interface BuildSuperHybridOptions {
 }
 
 /**
- * Builds a SuperHybrid line for the flip-flop target that follows the latest
- * draw in `before`. The source is the chronologically latest draw, which must be
- * the opposite session to `targetType`; otherwise (a same-session step) no
- * prediction is made. Returns null when there is no eligible source draw or not
- * enough history — no prediction is ever fabricated.
- *
- * Uses candidate generation + diversified selection when `extendedConfig` is
- * provided; falls back to the original weighted-sample approach otherwise.
+ * Weight-independent per-target inputs: the eligible source, session-split
+ * history, component vectors, and booster stats. Computing these once lets the
+ * tail search evaluate many candidate weight sets through the exact same
+ * prediction path without recomputing them per candidate.
  */
-export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): SuperHybridPrediction | null {
-  const { before, targetType } = opts;
-  const extendedConfig = opts.extendedConfig;
-  const weights = opts.weights ?? DEFAULT_SUPERHYBRID_WEIGHTS;
+interface TargetContext {
+  beforeLength: number;
+  targetType: DrawType;
+  targetDate: string;
+  source: SessionDraw;
+  targetDraws: SessionDraw[];
+  sourceDraws: SessionDraw[];
+  components: SuperHybridComponents;
+  bonusStats: NumberStat[];
+}
 
+function prepareTargetContext(opts: {
+  before: SessionDraw[];
+  targetType: DrawType;
+  targetDate?: string;
+}): TargetContext | null {
+  const { before, targetType } = opts;
   const source = latestSourceBefore(before, targetType);
   if (!source) return null;
   if (before.length < MIN_TRAIN) return null;
@@ -823,6 +873,28 @@ export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): Super
 
   const flips = flipFlopStats(before);
   const components = buildComponentVectors(targetDraws, sourceDraws, flips, source.numbers);
+  const bonusStats = scoreNumbers(targetDraws, "bonus_numbers", DEFAULT_WEIGHTS);
+
+  return {
+    beforeLength: before.length,
+    targetType,
+    targetDate,
+    source,
+    targetDraws,
+    sourceDraws,
+    components,
+    bonusStats,
+  };
+}
+
+function predictFromContext(
+  ctx: TargetContext,
+  weights: SuperHybridWeights,
+  extendedConfig?: SuperHybridExtendedConfig,
+  coverage?: { excluded: Set<number>; lineIndex: number; usedBoosters?: Set<number> },
+): SuperHybridPrediction | null {
+  const { targetType, targetDate, source, targetDraws, components, bonusStats } = ctx;
+  const sourceType = source.drawType;
 
   // Determine effective weights and flip-flop settings
   const direction = directionOf(sourceType, targetType);
@@ -837,7 +909,7 @@ export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): Super
 
   // Select four numbers with diversity
   let numbers: number[];
-  if (extendedConfig) {
+  if (extendedConfig && !coverage) {
     numbers = selectDiversifiedNumbers(pool, effectiveWeights);
     if (numbers.length < MAIN_COUNT) {
       // Fallback: if diversity selection yields too few, use top-4 by finalScore
@@ -849,8 +921,10 @@ export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): Super
     const combined = combineComponents(components, effectiveWeights);
     const poolStats: NumberStat[] = [];
     for (let n = 1; n <= MAIN_MAX; n += 1) {
+      if (coverage?.excluded.has(n)) continue;
       poolStats.push({ n, count: 0, lastSeen: null, score: combined[n] });
     }
+    if (poolStats.length < MAIN_COUNT) return null;
     const rand = mulberry32(
       seedFrom(
         [
@@ -860,8 +934,9 @@ export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): Super
           source.draw_date,
           source.draw_time,
           source.numbers.join("-"),
-          before.length,
+          ctx.beforeLength,
           SUPERHYBRID_WEIGHT_ORDER.map((key) => effectiveWeights[key]).join(","),
+          ...(coverage && coverage.lineIndex > 0 ? [String(coverage.lineIndex)] : []),
         ].join("|"),
       ),
     );
@@ -884,8 +959,8 @@ export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): Super
     numbers = sampled;
   }
 
-  // Booster selection (unchanged)
-  const bonusStats = scoreNumbers(targetDraws, "bonus_numbers", DEFAULT_WEIGHTS);
+  // Booster selection: the real booster is drawn from the 43 balls left after
+  // the 6 mains, so it can never equal a main number — exclude our mains too.
   const rand = mulberry32(
     seedFrom(
       [
@@ -895,16 +970,26 @@ export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): Super
         source.draw_date,
         source.draw_time,
         source.numbers.join("-"),
-        before.length,
+        ctx.beforeLength,
         SUPERHYBRID_WEIGHT_ORDER.map((key) => effectiveWeights[key]).join(","),
+        ...(coverage && coverage.lineIndex > 0 ? [String(coverage.lineIndex)] : []),
       ].join("|"),
     ),
   );
-  const [booster] = weightedSample(bonusStats, BONUS_COUNT, rand, SUPERHYBRID_SHARPEN);
+  const boosterCandidates = bonusStats.filter(
+    (stat) => !numbers.includes(stat.n) && !coverage?.usedBoosters?.has(stat.n),
+  );
+  const boosterPool = applyBoosterHalfFollow(
+    boosterCandidates,
+    source.bonus_numbers[0],
+    direction,
+  );
+  const [booster] = weightedSample(boosterPool, BONUS_COUNT, rand, SUPERHYBRID_SHARPEN);
 
   // Compute contributions and support
   const maxScore = Math.max(...pool.map((c) => c.finalScore)) || 1;
-  const avgScore = numbers.reduce((acc, n) => acc + pool.find((c) => c.n === n)?.finalScore ?? 0, 0) / numbers.length;
+  const avgScore =
+    numbers.reduce((acc, n) => acc + (pool.find((c) => c.n === n)?.finalScore ?? 0), 0) / numbers.length;
   const contributions = {} as SuperHybridWeights;
   for (const key of SUPERHYBRID_WEIGHT_ORDER) {
     if (key === "pattern") {
@@ -912,7 +997,8 @@ export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): Super
       continue;
     }
     const avg = numbers.reduce((acc, n) => acc + components[key][n], 0) / numbers.length;
-    contributions[key] = Math.round(effectiveWeights[key] * avg * 1000) / 1000;
+    const strength = key === "flipFlop" ? (enableFlipFlop ? flipFlopStrength : 0) : 1;
+    contributions[key] = Math.round(effectiveWeights[key] * avg * strength * 1000) / 1000;
   }
 
   const support = numbers.map((n) => {
@@ -924,7 +1010,7 @@ export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): Super
     target_type: targetType,
     target_date: targetDate,
     numbers,
-    bonus_numbers: [booster ?? bonusStats[0]?.n ?? 1],
+    bonus_numbers: [booster ?? boosterPool[0]?.n ?? 1],
     confidence: Math.round(Math.min(0.99, (avgScore / maxScore) * 0.92) * 100) / 100,
     source: {
       drawType: source.drawType,
@@ -936,6 +1022,56 @@ export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): Super
     contributions,
     support,
   };
+}
+
+/**
+ * Builds a SuperHybrid line for the flip-flop target that follows the latest
+ * draw in `before`. The source is the chronologically latest draw, which must be
+ * the opposite session to `targetType`; otherwise (a same-session step) no
+ * prediction is made. Returns null when there is no eligible source draw or not
+ * enough history — no prediction is ever fabricated.
+ *
+ * Uses candidate generation + diversified selection when `extendedConfig` is
+ * provided; falls back to the original weighted-sample approach otherwise.
+ */
+export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): SuperHybridPrediction | null {
+  const ctx = prepareTargetContext({
+    before: opts.before,
+    targetType: opts.targetType,
+    targetDate: opts.targetDate,
+  });
+  if (!ctx) return null;
+  return predictFromContext(ctx, opts.weights ?? DEFAULT_SUPERHYBRID_WEIGHTS, opts.extendedConfig);
+}
+
+/**
+ * Coverage mode: N lines for one target, each line's numbers excluded from the
+ * next so the lines are disjoint and spread across the pool. Every line has
+ * the same per-line odds; more distinct lines is the only honest way to raise
+ * the chance of at least one 3+ or 4-hit on a draw.
+ */
+export function buildSuperHybridCoveragePrediction(
+  opts: BuildSuperHybridOptions & { lines: number },
+): SuperHybridPrediction[] {
+  const ctx = prepareTargetContext({
+    before: opts.before,
+    targetType: opts.targetType,
+    targetDate: opts.targetDate,
+  });
+  if (!ctx) return [];
+  const weights = opts.weights ?? DEFAULT_SUPERHYBRID_WEIGHTS;
+  const excluded = new Set<number>();
+  const usedBoosters = new Set<number>();
+  const predictions: SuperHybridPrediction[] = [];
+  const maxLines = Math.max(0, Math.floor(opts.lines));
+  for (let lineIndex = 0; lineIndex < maxLines; lineIndex += 1) {
+    const prediction = predictFromContext(ctx, weights, undefined, { excluded, lineIndex, usedBoosters });
+    if (!prediction) break;
+    for (const n of prediction.numbers) excluded.add(n);
+    usedBoosters.add(prediction.bonus_numbers[0]);
+    predictions.push(prediction);
+  }
+  return predictions;
 }
 
 // ---------------------------------------------------------------------------
@@ -962,6 +1098,10 @@ export interface SessionMetrics {
   rate3Plus: number;
   /** Zero-hit rate. */
   zeroHitRate: number;
+  /** Count of strict 2+Bonus hits on the derived top-2 line (both mains + exact booster). */
+  twoPlusBonusHits: number;
+  /** Strict 2+Bonus hit rate on the derived line (6-decimal precision). */
+  twoPlusBonusHitRate: number;
 }
 
 export interface SuperHybridRun {
@@ -984,6 +1124,8 @@ export interface SuperHybridRun {
   frequencyBoosterHit: boolean;
   /** Per-number support for the predicted numbers. */
   support?: { n: number; componentSupportCount: number; finalScore: number }[];
+  /** Derived 2+Bonus line (top 2 scored mains + booster) and its strict result. */
+  twoPlusBonus?: TwoPlusBonusResult | null;
 }
 
 export interface SuperHybridReport {
@@ -1022,7 +1164,10 @@ function frequencyLine(targetDraws: EngineDraw[]): { main: number[]; booster: nu
     .map((s) => s.n)
     .sort((a, b) => a - b);
   const bonusStats = scoreNumbers(targetDraws, "bonus_numbers", DEFAULT_WEIGHTS);
-  const booster = [...bonusStats].sort((a, b) => (b.count === a.count ? a.n - b.n : b.count - a.count))[0]?.n ?? 1;
+  const booster =
+    [...bonusStats]
+      .filter((s) => !main.includes(s.n))
+      .sort((a, b) => (b.count === a.count ? a.n - b.n : b.count - a.count))[0]?.n ?? 1;
   return { main, booster };
 }
 
@@ -1035,15 +1180,97 @@ function randomLine(targetDate: string, targetType: DrawType): { main: number[];
     const idx = Math.floor(rand() * pool.length);
     main.push(pool.splice(idx, 1)[0]);
   }
-  const booster = Math.floor(rand() * MAIN_MAX) + 1;
+  const booster = pool[Math.floor(rand() * pool.length)] ?? 1;
   return { main: main.sort((a, b) => a - b), booster };
+}
+
+/** True when a predicted number matches any of the draw's 7 balls (6 main + booster). */
+export function isDrawnHit(number: number, actualMain: number[], actualBooster: number | null | undefined): boolean {
+  return actualMain.includes(number) || (actualBooster != null && number === actualBooster);
+}
+
+/**
+ * Hits include the draw's booster ball: a predicted number counts when it
+ * matches any of the 6 main numbers or the booster ball, even when none of the
+ * other numbers hit.
+ */
+export function countMainHits(predictedMain: number[], actualMain: number[], actualBooster: number | null | undefined): number {
+  return predictedMain.filter((n) => isDrawnHit(n, actualMain, actualBooster)).length;
+}
+
+export interface TwoPlusBonusLine {
+  /** The two engine-scored main numbers, highest base score first. */
+  main: number[];
+  booster: number;
+}
+
+export interface TwoPlusBonusResult extends TwoPlusBonusLine {
+  /** How many of the chosen 2 mains appear among the draw's 6 main numbers. */
+  mainHits: number;
+  /** True only when the booster equals the draw's exact booster ball. */
+  boosterExact: boolean;
+  /** Strict 2+Bonus hit: both chosen mains in the 6 mains AND exact booster. */
+  hit: boolean;
+}
+
+/**
+ * Derives the transparent 2+Bonus line from an existing 4+1 prediction: the
+ * two predicted mains with the highest engine base score (`finalScore` minus
+ * the component-support bonus, i.e. the weighted component score) plus the
+ * prediction's own booster. Returns null when support is unavailable.
+ */
+export function deriveTwoPlusBonusLine(
+  numbers: number[],
+  support: ReadonlyArray<{ n: number; componentSupportCount?: number; finalScore: number }> | null | undefined,
+  booster: number,
+): TwoPlusBonusLine | null {
+  const predicted = Array.from(new Set(numbers));
+  if (predicted.length < TWO_PLUS_BONUS_LINE_SIZE || !Number.isFinite(booster) || !Array.isArray(support)) {
+    return null;
+  }
+  const scored: { n: number; baseScore: number; supportCount: number }[] = [];
+  for (const entry of support) {
+    if (!entry || !predicted.includes(entry.n) || !Number.isFinite(entry.finalScore)) continue;
+    const supportCount =
+      typeof entry.componentSupportCount === "number" && Number.isFinite(entry.componentSupportCount)
+        ? entry.componentSupportCount
+        : 0;
+    scored.push({
+      n: entry.n,
+      baseScore: entry.finalScore - supportCount * SUPPORT_BONUS_PER_COMPONENT,
+      supportCount,
+    });
+  }
+  if (scored.length < TWO_PLUS_BONUS_LINE_SIZE) return null;
+  scored.sort((a, b) => b.baseScore - a.baseScore || b.supportCount - a.supportCount || a.n - b.n);
+  return { main: [scored[0].n, scored[1].n], booster };
+}
+
+/** Strict settlement for a 2+Bonus line against a draw's 6 mains + booster. */
+export function scoreTwoPlusBonusLine(
+  line: TwoPlusBonusLine,
+  actualMain: number[],
+  actualBooster: number | null | undefined,
+): TwoPlusBonusResult {
+  const actualSet = new Set(actualMain);
+  const mainHits = line.main.filter((n) => actualSet.has(n)).length;
+  const boosterExact = actualBooster != null && line.booster === actualBooster;
+  return {
+    ...line,
+    mainHits,
+    boosterExact,
+    hit: line.main.length === TWO_PLUS_BONUS_LINE_SIZE && mainHits === TWO_PLUS_BONUS_LINE_SIZE && boosterExact,
+  };
 }
 
 function metricsFrom(
   runs: SuperHybridRun[],
   pick: (run: SuperHybridRun) => { hits: number; booster: boolean; randomHits: number; randomBooster: boolean; frequencyHits: number; frequencyBooster: boolean },
 ): SessionMetrics {
-  const distribution = new Array<number>(MAIN_COUNT + 1).fill(0);
+  // Hits include the booster: every predicted pick (4 main + booster) counts
+  // when it matches any of the 7 drawn balls (6 main + booster), even if only
+  // the booster hits. Distribution spans 0..5.
+  const distribution = new Array<number>(MAIN_COUNT + 2).fill(0);
   let hits = 0;
   let best = 0;
   let four = 0;
@@ -1055,20 +1282,23 @@ function metricsFrom(
   let twoPlus = 0;
   let threePlus = 0;
   let zeroHits = 0;
+  let twoPlusBonusHits = 0;
 
   for (const run of runs) {
     const value = pick(run);
-    distribution[value.hits] += 1;
-    hits += value.hits;
-    if (value.hits > best) best = value.hits;
-    if (value.hits >= 4) four += 1;
-    if (value.hits >= 2) twoPlus += 1;
-    if (value.hits >= 3) threePlus += 1;
-    if (value.hits === 0) zeroHits += 1;
+    const totalHits = value.hits + (value.booster ? 1 : 0);
+    distribution[Math.min(totalHits, MAIN_COUNT + 1)] += 1;
+    hits += totalHits;
+    if (run.twoPlusBonus?.hit) twoPlusBonusHits += 1;
+    if (totalHits > best) best = totalHits;
+    if (totalHits >= 4) four += 1;
+    if (totalHits >= 2) twoPlus += 1;
+    if (totalHits >= 3) threePlus += 1;
+    if (totalHits === 0) zeroHits += 1;
     if (value.booster) booster += 1;
-    randomHits += value.randomHits;
+    randomHits += value.randomHits + (value.randomBooster ? 1 : 0);
     if (value.randomBooster) randomBooster += 1;
-    frequencyHits += value.frequencyHits;
+    frequencyHits += value.frequencyHits + (value.frequencyBooster ? 1 : 0);
     if (value.frequencyBooster) frequencyBooster += 1;
   }
 
@@ -1077,6 +1307,7 @@ function metricsFrom(
   const randomAvg = count ? randomHits / count : 0;
   const frequencyAvg = count ? frequencyHits / count : 0;
   const round = (value: number) => Math.round(value * 1000) / 1000;
+  const roundRate = (value: number) => Math.round(value * 1_000_000) / 1_000_000;
 
   return {
     testedDraws: count,
@@ -1099,6 +1330,8 @@ function metricsFrom(
     rate2Plus: count ? round(twoPlus / count) : 0,
     rate3Plus: count ? round(threePlus / count) : 0,
     zeroHitRate: count ? round(zeroHits / count) : 0,
+    twoPlusBonusHits,
+    twoPlusBonusHitRate: count ? roundRate(twoPlusBonusHits / count) : 0,
   };
 }
 
@@ -1147,10 +1380,18 @@ function scoreRunAt(
   });
   if (!prediction) return null;
 
-  const actualSet = new Set(target.numbers);
+  const actualSet = new Set([...target.numbers, target.bonus_numbers[0]]);
   const actualBooster = target.bonus_numbers[0];
   const random = randomLine(target.draw_date, target.drawType);
   const frequency = frequencyLine(before.filter((draw) => draw.drawType === target.drawType));
+  const twoPlusBonusLine = deriveTwoPlusBonusLine(
+    prediction.numbers,
+    prediction.support,
+    prediction.bonus_numbers[0],
+  );
+  const twoPlusBonus = twoPlusBonusLine
+    ? scoreTwoPlusBonusLine(twoPlusBonusLine, target.numbers, actualBooster)
+    : null;
 
   return {
     target_date: target.draw_date,
@@ -1162,15 +1403,16 @@ function scoreRunAt(
     predicted_booster: prediction.bonus_numbers[0],
     actual: target.numbers,
     actual_booster: actualBooster,
-    mainHits: prediction.numbers.filter((n) => actualSet.has(n)).length,
-    boosterHit: prediction.bonus_numbers[0] === actualBooster,
+    mainHits: countMainHits(prediction.numbers, target.numbers, actualBooster),
+    boosterHit: isDrawnHit(prediction.bonus_numbers[0], target.numbers, actualBooster),
     confidence: prediction.confidence,
     contributions: prediction.contributions,
     randomHits: random.main.filter((n) => actualSet.has(n)).length,
     frequencyHits: frequency.main.filter((n) => actualSet.has(n)).length,
-    randomBoosterHit: random.booster === actualBooster,
-    frequencyBoosterHit: frequency.booster === actualBooster,
+    randomBoosterHit: actualSet.has(random.booster),
+    frequencyBoosterHit: actualSet.has(frequency.booster),
     support: prediction.support,
+    twoPlusBonus,
   };
 }
 
@@ -1266,6 +1508,278 @@ export async function runSuperHybridBacktestAsync(
   }
 
   return summarizeSuperHybrid(runs, weights);
+}
+
+// ---------------------------------------------------------------------------
+// 4-hit tail weight search
+// ---------------------------------------------------------------------------
+
+export interface TailSearchMetrics {
+  testedDraws: number;
+  avgHits: number;
+  bestHits: number;
+  fourHitCount: number;
+  threePlusHitCount: number;
+  fourHitRate: number;
+  rate2Plus: number;
+  rate3Plus: number;
+  zeroHitRate: number;
+  boosterRate: number;
+  hitDistribution: { hits: number; lines: number; pct: number }[];
+}
+
+export interface TailSearchCandidate {
+  id: string;
+  label: string;
+  weights: SuperHybridWeights;
+  /** "weighted": deterministic weighted sampling (live default path); "diversified": candidate pool + diversified selection. */
+  selection: "weighted" | "diversified";
+}
+
+export interface TailSearchCandidateResult extends TailSearchCandidate {
+  rank: number;
+  isBest: boolean;
+  isDefault: boolean;
+  search: TailSearchMetrics;
+  oos: TailSearchMetrics;
+}
+
+export interface TailSearchReport {
+  strategy: typeof SUPERHYBRID_STRATEGY;
+  version: string;
+  generatedAt: string;
+  objective: string;
+  windows: {
+    search: { startDate: string | null; endDate: string | null; testedDraws: number };
+    oos: { startDate: string | null; endDate: string | null; testedDraws: number };
+  };
+  candidates: TailSearchCandidateResult[];
+  bestId: string;
+  defaultId: string;
+  warning: string;
+}
+
+export interface TailSearchOptions {
+  searchWindow?: number;
+  oosWindow?: number;
+  /** Candidate[0] is treated as the default/live baseline. */
+  candidates?: TailSearchCandidate[];
+}
+
+export const TAIL_SEARCH_DEFAULT_WINDOW = 480;
+export const TAIL_SEARCH_DEFAULT_OOS = 240;
+
+function tailWeights(
+  existingModel: number,
+  crossSession: number,
+  frequency: number,
+  recency: number,
+  gap: number,
+  pair: number,
+  flipFlop: number,
+  pattern: number,
+): SuperHybridWeights {
+  return { existingModel, crossSession, frequency, recency, gap, pair, flipFlop, pattern };
+}
+
+/**
+ * Candidate weight/selection variants for the 4-hit tail search. The first
+ * entry is the current live default; the rest are targeted emphases including
+ * repeat ("déjà-vu") heavy variants and diversified-selection variants.
+ */
+export const TAIL_SEARCH_CANDIDATES: TailSearchCandidate[] = [
+  { id: "live-default", label: "Live default (weighted sample)", weights: { ...DEFAULT_SUPERHYBRID_WEIGHTS }, selection: "weighted" },
+  { id: "default-diversified", label: "Live default (diversified selection)", weights: { ...DEFAULT_SUPERHYBRID_WEIGHTS }, selection: "diversified" },
+  { id: "dejavu-flipflop", label: "Déjà-vu repeat (flip-flop heavy)", weights: tailWeights(0.15, 0.15, 0.05, 0.05, 0, 0.05, 0.55, 0), selection: "weighted" },
+  { id: "dejavu-flipflop-diversified", label: "Déjà-vu repeat (diversified)", weights: tailWeights(0.15, 0.15, 0.05, 0.05, 0, 0.05, 0.55, 0), selection: "diversified" },
+  { id: "cross-heavy", label: "Cross-session heavy", weights: tailWeights(0.15, 0.45, 0.05, 0.1, 0, 0.05, 0.2, 0), selection: "weighted" },
+  { id: "cross-heavy-diversified", label: "Cross-session heavy (diversified)", weights: tailWeights(0.15, 0.45, 0.05, 0.1, 0, 0.05, 0.2, 0), selection: "diversified" },
+  { id: "frequency-hot", label: "Hot numbers (frequency heavy)", weights: tailWeights(0.25, 0.1, 0.4, 0.05, 0, 0.05, 0.15, 0), selection: "weighted" },
+  { id: "frequency-hot-diversified", label: "Hot numbers (diversified)", weights: tailWeights(0.25, 0.1, 0.4, 0.05, 0, 0.05, 0.15, 0), selection: "diversified" },
+  { id: "gap-overdue", label: "Overdue numbers (gap heavy)", weights: tailWeights(0.25, 0.1, 0.05, 0, 0.35, 0.05, 0.2, 0), selection: "weighted" },
+  { id: "pair-heavy", label: "Pair / co-occurrence heavy", weights: tailWeights(0.25, 0.1, 0.05, 0.05, 0, 0.35, 0.2, 0), selection: "weighted" },
+  { id: "recency-streak", label: "Recency streak", weights: tailWeights(0.2, 0.15, 0.05, 0.4, 0, 0, 0.2, 0), selection: "weighted" },
+  { id: "pattern-balanced", label: "Balanced + sum-range pattern", weights: tailWeights(0.25, 0.15, 0.15, 0.05, 0, 0, 0.25, 0.15), selection: "weighted" },
+  { id: "equal-diversified", label: "Equal weights (diversified)", weights: tailWeights(0.143, 0.143, 0.143, 0.143, 0.143, 0.143, 0.143, 0), selection: "diversified" },
+];
+
+function tailExtendedConfig(candidate: TailSearchCandidate): SuperHybridExtendedConfig | undefined {
+  if (candidate.selection !== "diversified") return undefined;
+  return {
+    weights: candidate.weights,
+    directionWeights: {
+      LUNCH_TO_TEA: candidate.weights,
+      TEA_TO_LUNCH: candidate.weights,
+    },
+    flipFlopStrength: 1.0,
+    enableFlipFlop: true,
+    optimizationScore: { ...DEFAULT_OPTIMIZATION_SCORE },
+  };
+}
+
+interface TailAcc {
+  tested: number;
+  hitsSum: number;
+  best: number;
+  four: number;
+  threePlus: number;
+  twoPlus: number;
+  zero: number;
+  booster: number;
+  distribution: number[];
+}
+
+function newTailAcc(): TailAcc {
+  return {
+    tested: 0,
+    hitsSum: 0,
+    best: 0,
+    four: 0,
+    threePlus: 0,
+    twoPlus: 0,
+    zero: 0,
+    booster: 0,
+    distribution: new Array<number>(MAIN_COUNT + 2).fill(0),
+  };
+}
+
+function recordTail(acc: TailAcc, hits: number, boosterHit: boolean): void {
+  const totalHits = hits + (boosterHit ? 1 : 0);
+  acc.tested += 1;
+  acc.hitsSum += totalHits;
+  if (totalHits > acc.best) acc.best = totalHits;
+  if (totalHits >= 4) acc.four += 1;
+  if (totalHits >= 3) acc.threePlus += 1;
+  if (totalHits >= 2) acc.twoPlus += 1;
+  if (totalHits === 0) acc.zero += 1;
+  if (boosterHit) acc.booster += 1;
+  acc.distribution[Math.min(totalHits, MAIN_COUNT + 1)] += 1;
+}
+
+function finalizeTail(acc: TailAcc): TailSearchMetrics {
+  const n = acc.tested;
+  const round = (value: number) => Math.round(value * 1000) / 1000;
+  return {
+    testedDraws: n,
+    avgHits: n ? round(acc.hitsSum / n) : 0,
+    bestHits: acc.best,
+    fourHitCount: acc.four,
+    threePlusHitCount: acc.threePlus,
+    fourHitRate: n ? round(acc.four / n) : 0,
+    rate2Plus: n ? round(acc.twoPlus / n) : 0,
+    rate3Plus: n ? round(acc.threePlus / n) : 0,
+    zeroHitRate: n ? round(acc.zero / n) : 0,
+    boosterRate: n ? round(acc.booster / n) : 0,
+    hitDistribution: acc.distribution.map((lines, hits) => ({
+      hits,
+      lines,
+      pct: n ? round((lines / n) * 100) : 0,
+    })),
+  };
+}
+
+/** Tail-lock ordering: 4-hits first, then 3+ hits, then average hits. */
+function betterTail(a: TailAcc, b: TailAcc): boolean {
+  if (a.four !== b.four) return a.four > b.four;
+  if (a.threePlus !== b.threePlus) return a.threePlus > b.threePlus;
+  const avgA = a.tested ? a.hitsSum / a.tested : 0;
+  const avgB = b.tested ? b.hitsSum / b.tested : 0;
+  return avgA > avgB;
+}
+
+/**
+ * 4-hit tail weight search.
+ *
+ * Splits the most recent draws into two consecutive windows:
+ *   SEARCH — earlier window; every candidate is evaluated walk-forward and
+ *            ranked by the tail-lock objective (4-hit count, then 3+ hit
+ *            count, then average hits);
+ *   OOS    — later, untouched window; the same candidates are reported there.
+ *
+ * Every prediction uses only draws strictly before its target (same
+ * `prepareTargetContext` + `predictFromContext` path as the live engine).
+ * The report is diagnostic only — it never writes weights or predictions.
+ */
+export async function runTailWeightSearch(
+  draws: Uk49sDraw[],
+  options: TailSearchOptions = {},
+): Promise<TailSearchReport> {
+  const candidates = options.candidates ?? TAIL_SEARCH_CANDIDATES;
+  const allAsc = sortChronological(toSessionDraws(draws));
+  const searchWindow = Math.max(1, Math.floor(options.searchWindow ?? TAIL_SEARCH_DEFAULT_WINDOW));
+  const oosWindow = Math.max(1, Math.floor(options.oosWindow ?? TAIL_SEARCH_DEFAULT_OOS));
+  const oosStart = Math.max(MIN_TRAIN + 1, allAsc.length - oosWindow);
+  const searchStart = Math.max(MIN_TRAIN + 1, oosStart - searchWindow);
+
+  const searchAcc = candidates.map(() => newTailAcc());
+  const oosAcc = candidates.map(() => newTailAcc());
+  const windows: TailSearchReport["windows"] = {
+    search: { startDate: null, endDate: null, testedDraws: 0 },
+    oos: { startDate: null, endDate: null, testedDraws: 0 },
+  };
+
+  for (let i = searchStart; i < allAsc.length; i += 1) {
+    const previous = allAsc[i - 1];
+    const target = allAsc[i];
+    if (!previous || previous.drawType === target.drawType) continue;
+    const phase = i < oosStart ? "search" : "oos";
+    const before = allAsc.slice(0, i);
+    if (before.length < MIN_TRAIN) continue;
+
+    const ctx = prepareTargetContext({ before, targetType: target.drawType, targetDate: target.draw_date });
+    if (!ctx) continue;
+
+    const meta = windows[phase];
+    if (!meta.startDate) meta.startDate = target.draw_date;
+    meta.endDate = target.draw_date;
+    meta.testedDraws += 1;
+
+    const actualBooster = target.bonus_numbers[0];
+    const accs = phase === "search" ? searchAcc : oosAcc;
+
+    for (let ci = 0; ci < candidates.length; ci += 1) {
+      const candidate = candidates[ci];
+      const prediction = predictFromContext(ctx, candidate.weights, tailExtendedConfig(candidate));
+      if (!prediction) continue;
+      const hits = countMainHits(prediction.numbers, target.numbers, actualBooster);
+      recordTail(accs[ci], hits, isDrawnHit(prediction.bonus_numbers[0], target.numbers, actualBooster));
+    }
+
+    await yieldToEventLoop();
+  }
+
+  const searchMetrics = searchAcc.map(finalizeTail);
+  const oosMetrics = oosAcc.map(finalizeTail);
+  const order = candidates
+    .map((_, index) => index)
+    .sort((a, b) => {
+      if (betterTail(searchAcc[a], searchAcc[b])) return -1;
+      if (betterTail(searchAcc[b], searchAcc[a])) return 1;
+      return 0;
+    });
+
+  const results: TailSearchCandidateResult[] = order.map((candidateIndex, position) => ({
+    ...candidates[candidateIndex],
+    rank: position + 1,
+    isBest: position === 0,
+    isDefault: candidateIndex === 0,
+    search: searchMetrics[candidateIndex],
+    oos: oosMetrics[candidateIndex],
+  }));
+
+  return {
+    strategy: SUPERHYBRID_STRATEGY,
+    version: SUPERHYBRID_VERSION,
+    generatedAt: new Date().toISOString(),
+    objective:
+      "Rank candidates by 4+ total-hit count (including the booster), then 3+ hit count, then average total hits on the SEARCH window only; report the same candidates untouched on the later OOS window.",
+    windows,
+    candidates: results,
+    bestId: results[0]?.id ?? "",
+    defaultId: candidates[0]?.id ?? "",
+    warning:
+      "Lottery draws are random: hits include the booster (every predicted pick — 4 main + booster — counts when it matches any of the 7 drawn balls), so a fixed 5-pick line has roughly a 1 in 1,279 chance of 4+ hits (4 main numbers alone is 1 in 14,125) and no weighting changes that. Across a few hundred draws the expected number of 4+ hits is near zero, so the search ranking is mostly noise — judge candidates by the held-out OOS window, and expect chance level. Nothing here changes the active model.",
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1405,6 +1919,8 @@ export interface WalkForwardPhase {
 }
 
 export interface WalkForwardReport {
+  strategy: typeof SUPERHYBRID_STRATEGY;
+  version: string;
   phases: WalkForwardPhase[];
   /** The frozen config after the VALIDATE phase. */
   frozenConfig: SuperHybridExtendedConfig;
@@ -1417,6 +1933,10 @@ export interface WalkForwardReport {
   chronologyViolations: number;
   /** Number of future-data leaks detected in the OOS runs. */
   futureDataLeaks: number;
+  /** Session breakdown of the OOS runs. */
+  bySession: Record<DrawType, SessionMetrics>;
+  /** OOS runs used for diagnostics. */
+  runs: SuperHybridRun[];
 }
 
 /**
@@ -1525,6 +2045,8 @@ export async function runWalkForwardValidation(
   const futureDataLeaks = countFutureDataLeaks(oosReport.runs, allAsc);
 
   return {
+    strategy: SUPERHYBRID_STRATEGY,
+    version: SUPERHYBRID_VERSION,
     phases,
     frozenConfig,
     oosMetrics: oosReport.overall,
@@ -1532,6 +2054,8 @@ export async function runWalkForwardValidation(
     validationScore: freezeOptimizationScore,
     chronologyViolations,
     futureDataLeaks,
+    bySession: oosReport.bySession,
+    runs: oosReport.runs,
   };
 }
   

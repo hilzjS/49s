@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "pnpm run build && cross-env NODE_ENV=development pnpm run start",
     "build": "node ./build.mjs",
+    "build:vercel": "node ./build.mjs --vercel",
+    "build:worker": "node ./build.mjs --worker",
     "start": "node --enable-source-maps --env-file-if-exists=../../.env ./dist/index.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "tsx --test src/**/*.test.ts",

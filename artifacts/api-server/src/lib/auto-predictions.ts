@@ -20,8 +20,8 @@ import { db } from "@workspace/db";
 import { DRAW_TIMES, uk49sPredictions, type DrawType } from "@workspace/db/schema";
 import { eq } from "drizzle-orm";
 import { refreshLatestDrawsQuietly, updateLatestDraws } from "./ingestion-service";
-import { matchPredictionWithResult } from "./prediction-service";
-import { generateFlipFlopPrediction } from "./superhybrid-service";
+import { resolvePendingPredictions } from "./prediction-service";
+import { generateFlipFlopPrediction, warmSuperHybridPerformance } from "./superhybrid-service";
 import { logger } from "./logger";
 
 export interface DrawTypeUpdateResult {
@@ -83,6 +83,11 @@ export async function runDailyPredictionUpdate(): Promise<DailyUpdateReport> {
       logger.error({ error }, "Automatic update: refreshing the latest results failed");
     }
 
+    const resolution = await resolvePendingPredictions();
+    logger.info(
+      resolution,
+      "Automatic update: pending predictions resolved against recorded draws",
+    );
     const results = await runPredictionCycle();
 
     const report: DailyUpdateReport = {
@@ -100,6 +105,7 @@ export async function runDailyPredictionUpdate(): Promise<DailyUpdateReport> {
       },
       "Automatic update complete",
     );
+    warmSuperHybridPerformance();
 
     return report;
   } finally {
@@ -160,17 +166,8 @@ export async function runDrawCheck(): Promise<DrawCheckReport> {
       }
     }
 
-    for (const entry of pending) {
-      try {
-        await matchPredictionWithResult(entry.id);
-      } catch (error) {
-        logger.warn({ error, predictionId: entry.id }, "Awaiting-draw check: matching a prediction failed");
-      }
-    }
-
-    // Counted before the cycle adds the next draw's prediction.
-    const unresolved = (await pendingPredictions()).length;
-    const matched = pending.length - unresolved;
+    const resolution = await resolvePendingPredictions();
+    logger.info(resolution, "Awaiting-draw check: matching complete");
 
     const results = await runPredictionCycle();
 
@@ -179,21 +176,22 @@ export async function runDrawCheck(): Promise<DrawCheckReport> {
       finishedAt: new Date().toISOString(),
       skipped: false,
       pendingBefore: pending.length,
-      matched,
-      unresolved,
+      matched: resolution.resolved,
+      unresolved: resolution.unresolved,
       refreshed,
       results,
     };
 
     logger.info(
       {
-        matched,
-        unresolved,
+        matched: resolution.resolved,
+        unresolved: resolution.unresolved,
         refreshed,
         predictions: results.map((r) => ({ drawType: r.drawType, date: r.predictionDate, generated: r.generated })),
       },
       "Awaiting-draw check complete",
     );
+    warmSuperHybridPerformance();
 
     return report;
   } finally {
@@ -220,8 +218,7 @@ async function pendingPredictions(): Promise<{ id: number; drawType: DrawType; p
  */
 function drawDue(predictionDate: string, drawType: DrawType): boolean {
   const trimmedDate = predictionDate.trim();
-  const trimmedType = drawType.trim();
-  const at = Date.parse(`${trimmedDate}T${DRAW_TIMES[trimmedType]}:00Z`);
+  const at = Date.parse(`${trimmedDate}T${DRAW_TIMES[drawType]}:00Z`);
   if (Number.isNaN(at)) return true; // unknown date → check anyway
   return at - 60 * 60 * 1000 <= Date.now();
 }

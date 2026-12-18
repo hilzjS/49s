@@ -65,7 +65,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setTimeout(() => resolve({ data: null }), AUTH_TIMEOUT_MS),
         ),
       ]);
-      setProfile((result.data as Profile | null) ?? null);
+      const loaded = (result.data as Profile | null) ?? null;
+      // Admins always get premium access, whatever plan they bought.
+      setProfile(
+        loaded?.role === 'admin' && loaded.plan_id !== 'vip' ? { ...loaded, plan_id: 'vip' } : loaded,
+      );
     } catch {
       // Supabase unreachable (offline / project disconnected): fall back to a
       // null profile so the app still renders instead of hanging.

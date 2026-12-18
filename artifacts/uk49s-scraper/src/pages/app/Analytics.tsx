@@ -1,7 +1,9 @@
 import { useMemo, useState } from 'react';
 import { BarChart3, Flame, Snowflake, Sparkles, TrendingUp } from 'lucide-react';
-import { api, backtestApi, type DrawType } from '@/lib/api';
+import { api, type DrawType } from '@/lib/api';
 import { useAsync, formatDate } from '@/lib/useAsync';
+import { CHANCE, compareToChance } from '@/lib/stats';
+import { ChancePanel } from '@/components/ChancePanel';
 import { BarFrequencyChart, CHART_COLORS, DonutChart, TrendAreaChart } from '@/components/charts';
 import {
   Badge,
@@ -13,7 +15,6 @@ import {
   Spinner,
   StatCard,
   Tabs,
-  percent,
 } from '@/components/ui';
 
 interface DrawRow {
@@ -50,7 +51,7 @@ export default function Analytics() {
   }, []);
 
   const model = useAsync(() => api.getActiveModel(drawType), [drawType]);
-  const backtest = useAsync(() => backtestApi.getBacktestLatest(drawType), [drawType]);
+  const enginePerf = useAsync(() => api.getSuperHybridPerformance(), []);
   const history = useAsync(() => api.getPredictionHistory(drawType, 60), [drawType]);
 
   const rows = useMemo(
@@ -111,17 +112,11 @@ export default function Analytics() {
       .reverse();
     return resolved.map((p) => ({
       label: p.predictionDate.slice(5),
-      value: p.mainHits ?? 0,
+      value: (p.mainHits ?? 0) + (p.boosterHit ? 1 : 0),
     }));
   }, [history.data]);
 
   const resolvedCount = (history.data?.predictions ?? []).filter((p) => p.mainHits != null).length;
-  const avgHits =
-    resolvedCount > 0
-      ? (history.data?.predictions ?? [])
-          .filter((p) => p.mainHits != null)
-          .reduce((sum, p) => sum + (p.mainHits ?? 0), 0) / resolvedCount
-      : null;
 
   const topWeights = model.data?.model
     ? Object.entries(model.data.model.weights)
@@ -129,7 +124,9 @@ export default function Analytics() {
         .slice(0, 6)
     : [];
   const maxWeight = topWeights.length ? Math.max(...topWeights.map(([, v]) => v)) : 1;
-  const bt = backtest.data?.backtest;
+  const perf = enginePerf.data?.performance;
+  const sessionMetrics = perf?.bySession[drawType] ?? perf?.overall ?? null;
+  const perfCmp = compareToChance(sessionMetrics);
 
   return (
     <div className="space-y-6">
@@ -167,11 +164,10 @@ export default function Analytics() {
         </Card>
       ) : (
         <>
-          {backtest.data?.statsSince ?? history.data?.statsSince ? (
+          {history.data?.statsSince ? (
             <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-2)] px-4 py-3 text-[12px] text-[var(--text-2)]">
               Performance statistics count only predictions and backtests from the current model, applied{' '}
-              {formatDate(backtest.data?.statsSince ?? history.data?.statsSince)}. Earlier figures are kept but no
-              longer counted.
+              {formatDate(history.data.statsSince)}. Earlier figures are kept but no longer counted.
             </div>
           ) : null}
 
@@ -198,9 +194,13 @@ export default function Analytics() {
               tone="mint"
             />
             <StatCard
-              label="Avg main hits"
-              value={avgHits != null ? avgHits.toFixed(2) : '—'}
-              hint={`${resolvedCount} resolved predictions`}
+              label="Avg hits (incl. booster)"
+              value={perfCmp ? perfCmp.avgHits.toFixed(3) : '—'}
+              hint={
+                perfCmp
+                  ? `95% CI ${perfCmp.avgHitsCi95[0].toFixed(3)}–${perfCmp.avgHitsCi95[1].toFixed(3)} · chance ${CHANCE.expectedAvgHits.toFixed(3)}`
+                  : `${resolvedCount} resolved predictions`
+              }
               icon={<Sparkles size={17} />}
               tone="gold"
             />
@@ -279,33 +279,17 @@ export default function Analytics() {
             </Card>
 
             <Card>
-              <PanelHeader title="Backtest summary" subtitle="Out-of-sample comparison" />
-              <div className="space-y-4 p-5">
-                {!bt ? (
-                  <EmptyState title="No backtest yet" description="Run a backtest to see model vs baselines." />
+              <PanelHeader
+                title="Performance vs chance"
+                subtitle={`${drawType === 'lunchtime' ? 'Lunchtime' : 'Teatime'} · walk-forward, same engine as the live call`}
+              />
+              <div className="p-5">
+                {enginePerf.loading ? (
+                  <Spinner />
+                ) : !perfCmp ? (
+                  <EmptyState title="No performance data" description="Walk-forward results appear once enough draws are recorded." />
                 ) : (
-                  <>
-                    <div className="grid grid-cols-3 gap-4">
-                      <div>
-                        <p className="eyebrow">Engine</p>
-                        <p className="stat-value-sm mt-1">{bt.avgHits.toFixed(3)}</p>
-                      </div>
-                      <div>
-                        <p className="eyebrow">Random</p>
-                        <p className="stat-value-sm mt-1 text-[var(--text-2)]">{bt.randomBaseline.toFixed(3)}</p>
-                      </div>
-                      <div>
-                        <p className="eyebrow">Best line</p>
-                        <p className="stat-value-sm mt-1 text-[var(--text-2)]">{bt.bestHits}</p>
-                      </div>
-                    </div>
-                    <div className="card-2 flex items-center justify-between p-3 text-[12.5px]">
-                      <span className="text-[var(--text-2)]">4-hit rate</span>
-                      <Badge tone={bt.avgHits >= bt.randomBaseline ? 'mint' : 'neutral'}>
-                        {percent(bt.fourHitRate)} · {bt.totalPredictions} draws
-                      </Badge>
-                    </div>
-                  </>
+                  <ChancePanel metrics={sessionMetrics} compact />
                 )}
               </div>
             </Card>

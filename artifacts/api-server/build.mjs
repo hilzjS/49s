@@ -9,20 +9,40 @@ import { rm } from "node:fs/promises";
 globalThis.require = createRequire(import.meta.url);
 
 const artifactDir = path.dirname(fileURLToPath(import.meta.url));
+const isVercel = process.argv.includes("--vercel");
+const isWorker = process.argv.includes("--worker");
 
 async function buildAll() {
   const distDir = path.resolve(artifactDir, "dist");
-  await rm(distDir, { recursive: true, force: true });
+  const outfile = isWorker
+    ? path.resolve(artifactDir, "worker-dist", "index.mjs")
+    : isVercel
+      ? path.resolve(artifactDir, "..", "..", "api", "index.mjs")
+      : undefined;
+  if (!isVercel && !isWorker) {
+    await rm(distDir, { recursive: true, force: true });
+  }
 
   await esbuild({
-    // Single entry: the API server. (The old optimizer worker thread is gone —
-    // the walk-forward tuner now runs in-process and yields to the event loop.)
-    entryPoints: [path.resolve(artifactDir, "src/index.ts")],
+    // Single entry: the API server, its Vercel handler variant, or the
+    // VPS auto-jobs worker. The old optimizer worker thread is gone — the
+    // walk-forward tuner now runs in-process and yields to the event loop.
+    entryPoints: [
+      path.resolve(
+        artifactDir,
+        isVercel
+          ? "src/vercel-entry.ts"
+          : isWorker
+            ? "src/worker.ts"
+            : "src/index.ts",
+      ),
+    ],
       platform: "node",
       bundle: true,
       format: "esm",
-      outdir: distDir,
-      outExtension: { ".js": ".mjs" },
+      ...(outfile
+        ? { outfile }
+        : { outdir: distDir, outExtension: { ".js": ".mjs" } }),
     logLevel: "info",
     // Some packages may not be bundleable, so we externalize them, we can add more here as needed.
     // Some of the packages below may not be imported or installed, but we're adding them in case they are in the future.
@@ -103,11 +123,13 @@ async function buildAll() {
       "puppeteer-core",
       "electron",
     ],
-    sourcemap: "linked",
-    plugins: [
-      // pino relies on workers to handle logging, instead of externalizing it we use a plugin to handle it
-      esbuildPluginPino({ transports: ["pino-pretty"] })
-    ],
+    sourcemap: isVercel ? false : "linked",
+    plugins: isVercel || isWorker
+      ? []
+      : [
+          // pino relies on workers to handle logging, instead of externalizing it we use a plugin to handle it
+          esbuildPluginPino({ transports: ["pino-pretty"] }),
+        ],
     // Make sure packages that are cjs only (e.g. express) but are bundled continue to work in our esm output file
     banner: {
       js: `import { createRequire as __bannerCrReq } from 'node:module';

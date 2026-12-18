@@ -10,6 +10,7 @@ import {
   LineChart,
   Lock,
   Moon,
+  RotateCcw,
   Rocket,
   ShieldCheck,
   Sparkles,
@@ -17,8 +18,9 @@ import {
   Target,
   TrendingUp,
 } from 'lucide-react';
-import { Badge, Ball, Button, Card } from '@/components/ui';
-import { TrendAreaChart } from '@/components/charts';
+import { Badge, Button, Card } from '@/components/ui';
+import { api, type Draw, type DrawType } from '@/lib/api';
+import { formatDate } from '@/lib/useAsync';
 import { FALLBACK_PLANS, fetchPlans, formatPrice, type Plan } from '@/lib/plans';
 import { useAuth } from '@/lib/auth';
 
@@ -31,8 +33,8 @@ const steps = [
 ];
 
 const features = [
-  { icon: Sun, title: 'Lunchtime predictions', text: 'Dedicated 13:00 model and history.' },
-  { icon: Moon, title: 'Teatime predictions', text: 'A completely separate 18:45 model.' },
+  { icon: Sun, title: 'Lunchtime predictions', text: 'Dedicated 12:30 model and history.' },
+  { icon: Moon, title: 'Teatime predictions', text: 'A completely separate 17:49 model.' },
   { icon: Database, title: 'Historical analysis', text: 'Browse and export validated draws.' },
   { icon: LineChart, title: 'Backtesting', text: 'Walk-forward validation against real baselines.' },
   { icon: BarChart3, title: 'Model analytics', text: 'See what drives each ranking.' },
@@ -40,60 +42,162 @@ const features = [
   { icon: TrendingUp, title: 'Performance statistics', text: 'Honest, out-of-sample metrics.' },
 ];
 
-function PreviewCard() {
-  const trend = [
-    { label: 'W1', value: 0.41 },
-    { label: 'W2', value: 0.44 },
-    { label: 'W3', value: 0.39 },
-    { label: 'W4', value: 0.47 },
-    { label: 'W5', value: 0.45 },
-    { label: 'W6', value: 0.49 },
-    { label: 'W7', value: 0.46 },
-  ];
+function LottoBall({
+  number,
+  booster = false,
+  index,
+  revealKey,
+}: {
+  number: number;
+  booster?: boolean;
+  index: number;
+  revealKey: string;
+}) {
+  return (
+    <span
+      key={`${revealKey}-${booster ? 'b' : 'm'}-${index}`}
+      className="lotto-ball-wrap"
+      style={{ animationDelay: `${0.15 + index * 0.34}s` }}
+    >
+      <span className={`lotto-ball ${booster ? 'lotto-ball-booster' : ''}`} aria-label={`${booster ? 'Booster' : 'Ball'} ${number}`}>
+        <span className="relative z-10">{String(number).padStart(2, '0')}</span>
+      </span>
+    </span>
+  );
+}
+
+function LiveDrawCard() {
+  const [drawType, setDrawType] = useState<DrawType>('lunchtime');
+  const [draws, setDraws] = useState<Record<DrawType, Draw | null>>({
+    lunchtime: null,
+    teatime: null,
+  });
+  const [loading, setLoading] = useState(true);
+  const [replay, setReplay] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    const loadDraws = () =>
+      Promise.all([
+        api.getLatestDraws('lunchtime', 1).catch(() => null),
+        api.getLatestDraws('teatime', 1).catch(() => null),
+      ]).then(([lunchRes, teaRes]) => {
+        if (!active) return;
+        setDraws((prev) => ({
+          lunchtime: lunchRes?.draws?.[0] ?? prev.lunchtime,
+          teatime: teaRes?.draws?.[0] ?? prev.teatime,
+        }));
+        setLoading(false);
+      });
+    void loadDraws();
+    const poll = setInterval(loadDraws, 60_000);
+    return () => {
+      active = false;
+      clearInterval(poll);
+    };
+  }, []);
+
+  const draw = draws[drawType];
+  const isLunch = drawType === 'lunchtime';
+  const label = isLunch ? 'Lunchtime' : 'Teatime';
+  const time = isLunch ? '12:30' : '17:49';
+  const revealKey = draw
+    ? `${drawType}-${draw.drawDate}-${draw.mainNumbers.join(',')}-${draw.boosterBall}-${replay}`
+    : `${drawType}-${replay}`;
+
   return (
     <Card className="w-full p-5 shadow-2xl">
-      <div className="flex items-center justify-between">
-        <span className="eyebrow">Today’s predictions</span>
-        <Badge tone="mint">Live model</Badge>
+      <div className="flex items-center justify-between gap-3">
+        <span className="eyebrow">Latest draw</span>
+        <Badge tone="mint">
+          <span className="live-dot" /> Official result
+        </Badge>
       </div>
-      <div className="mt-4 grid gap-3 sm:grid-cols-2">
-        <div className="card-2 p-4">
-          <div className="flex items-center gap-2 text-[12px] text-[var(--text-3)]">
-            <Sun size={14} /> LUNCHTIME · 13:00
-          </div>
-          <div className="mt-3 flex flex-wrap gap-2">
-            <Ball number={5} size="sm" />
-            <Ball number={17} size="sm" />
-            <Ball number={24} size="sm" />
-            <Ball number={31} size="sm" />
-            <Ball number={42} booster size="sm" />
-          </div>
+
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex rounded-full border border-[var(--line-2)] bg-[var(--surface-2)] p-1">
+          {(['lunchtime', 'teatime'] as DrawType[]).map((session) => {
+            const active = drawType === session;
+            return (
+              <button
+                key={session}
+                type="button"
+                onClick={() => setDrawType(session)}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-semibold transition ${
+                  active
+                    ? 'bg-[var(--gold)] text-[#17130a]'
+                    : 'text-[var(--text-3)] hover:text-[var(--text)]'
+                }`}
+              >
+                {session === 'lunchtime' ? <Sun size={13} /> : <Moon size={13} />}
+                {session === 'lunchtime' ? 'Lunchtime' : 'Teatime'}
+              </button>
+            );
+          })}
         </div>
-        <div className="card-2 p-4">
-          <div className="flex items-center gap-2 text-[12px] text-[var(--text-3)]">
-            <Moon size={14} /> TEATIME · 18:45
-          </div>
-          <div className="mt-3 flex flex-wrap gap-2">
-            <Ball number={8} size="sm" />
-            <Ball number={19} size="sm" />
-            <Ball number={28} size="sm" />
-            <Ball number={39} size="sm" />
-            <Ball number={12} booster size="sm" />
-          </div>
+        <div className="text-right">
+          <p className="text-[13px] font-semibold text-[var(--text)]">
+            {draw ? formatDate(draw.drawDate) : loading ? 'Loading…' : '—'}
+          </p>
+          <p className="text-[11px] text-[var(--text-3)]">
+            {label} · {time}
+          </p>
         </div>
       </div>
-      <div className="mt-4 card-2 p-3">
-        <div className="flex items-center justify-between px-1 pb-1">
-          <span className="text-[11px] uppercase tracking-[0.12em] text-[var(--text-3)]">
-            Rolling hit rate
+
+      <div className="lotto-stage relative mt-4 overflow-hidden rounded-2xl px-4 py-6 sm:px-6">
+        <div className="relative flex items-center justify-center">
+          <span className="eyebrow tracking-[0.18em]">
+            {label} draw · 6 main numbers + booster
           </span>
-          <span className="mono text-[12px] text-[var(--mint)]">+3.1%</span>
         </div>
-        <TrendAreaChart data={trend} name="hits" />
+
+        {loading && !draw ? (
+          <div className="relative mt-6 flex flex-wrap items-center justify-center gap-1.5 sm:gap-2.5">
+            {Array.from({ length: 6 }, (_, i) => (
+              <span key={i} className="lotto-ball lotto-ball-empty" />
+            ))}
+          </div>
+        ) : !draw ? (
+          <div className="relative py-10 text-center text-[12px] text-[var(--text-3)]">
+            Latest draw results are unavailable right now.
+          </div>
+        ) : (
+          <>
+            <div className="relative mt-6 flex flex-wrap items-center justify-center gap-1.5 sm:gap-2.5">
+              {draw.mainNumbers.map((n, index) => (
+                <LottoBall key={`${revealKey}-m-${index}`} number={n} index={index} revealKey={revealKey} />
+              ))}
+            </div>
+            <div className="lotto-track mx-auto mt-5 w-2/3" />
+            <div className="relative mt-4 flex items-center justify-center gap-3">
+              <span className="eyebrow">Booster</span>
+              <LottoBall
+                key={`${revealKey}-b`}
+                number={draw.boosterBall}
+                booster
+                index={6}
+                revealKey={revealKey}
+              />
+              <span className="eyebrow">Ball</span>
+            </div>
+          </>
+        )}
       </div>
-      <p className="mt-3 text-center text-[10.5px] text-[var(--text-3)]">
-        Illustrative interface — not a guarantee of results.
-      </p>
+
+      <div className="mt-3 flex items-center justify-between gap-3 px-1">
+        <p className="text-[11px] text-[var(--text-3)]">
+          Real, verified UK49s results — revealed ball by ball.
+        </p>
+        <button
+          type="button"
+          onClick={() => setReplay((value) => value + 1)}
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--line-2)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-2)] transition hover:border-[var(--gold)]/50 hover:text-[var(--text)]"
+          aria-label="Replay draw animation"
+        >
+          <RotateCcw size={12} /> Replay
+        </button>
+      </div>
     </Card>
   );
 }
@@ -190,7 +294,7 @@ export default function Landing() {
             </div>
           </div>
           <div className="fade-up">
-            <PreviewCard />
+            <LiveDrawCard />
           </div>
         </div>
       </section>

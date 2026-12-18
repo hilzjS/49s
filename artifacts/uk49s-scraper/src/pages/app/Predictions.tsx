@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, RefreshCw, Sparkles, Target, TrendingUp, Wand2 } from 'lucide-react';
-import { api, backtestApi, type DrawType } from '@/lib/api';
+import { api, type DrawType } from '@/lib/api';
 import { useAsync, formatDate, formatDateTime } from '@/lib/useAsync';
 import { useAuth } from '@/lib/auth';
+import { CHANCE, TWO_PLUS_BONUS_CHANCE, compareToChance, formatSmallRate } from '@/lib/stats';
+import { ChancePanel } from '@/components/ChancePanel';
 import {
   Badge,
   Balls,
@@ -14,7 +16,6 @@ import {
   ProgressBar,
   Spinner,
   Tabs,
-  percent,
 } from '@/components/ui';
 
 export default function Predictions() {
@@ -27,17 +28,23 @@ export default function Predictions() {
 
   const latest = useAsync(() => api.getLatestPrediction(drawType), [drawType]);
   const model = useAsync(() => api.getActiveModel(drawType), [drawType]);
-  const backtest = useAsync(() => backtestApi.getBacktestLatest(drawType), [drawType]);
+  const performance = useAsync(() => api.getSuperHybridPerformance(), []);
   const history = useAsync(() => api.getPredictionHistory(drawType, 20), [drawType]);
 
   const label = drawType === 'lunchtime' ? 'Lunchtime' : 'Teatime';
   const prediction = latest.data?.prediction;
-  const bt = backtest.data?.backtest;
+  const twoPlusBonus = prediction?.twoPlusBonus ?? null;
+  const perf = performance.data?.performance;
+  const sessionMetrics = perf?.bySession[drawType] ?? perf?.overall ?? null;
+  const perfCmp = compareToChance(sessionMetrics);
   const activeModel = model.data?.model;
 
   const resolved = (history.data?.predictions ?? []).filter((p) => p.mainHits != null);
+  // Hits include the booster: every pick (4 main + booster) counts vs all 7 drawn balls.
+  const hitsOf = (p: { mainHits: number | null; boosterHit: boolean | null }) =>
+    (p.mainHits ?? 0) + (p.boosterHit ? 1 : 0);
   const avgHits = resolved.length
-    ? resolved.reduce((sum, p) => sum + (p.mainHits ?? 0), 0) / resolved.length
+    ? resolved.reduce((sum, p) => sum + hitsOf(p), 0) / resolved.length
     : null;
   const topWeights = activeModel
     ? Object.entries(activeModel.weights)
@@ -159,7 +166,7 @@ export default function Predictions() {
               <Badge tone={prediction.status === 'pending' || prediction.status === 'generated' ? 'neutral' : 'mint'}>
                 {prediction.status === 'pending' || prediction.status === 'generated'
                   ? 'Awaiting draw'
-                  : `${prediction.mainHits ?? 0} hits${prediction.boosterHit ? ' · booster' : ''}`}
+                  : `${hitsOf(prediction)} hits${prediction.boosterHit ? ' (incl. booster)' : ''}`}
               </Badge>
             </div>
 
@@ -216,21 +223,61 @@ export default function Predictions() {
         </Card>
       )}
 
+      {twoPlusBonus ? (
+        <Card>
+          <PanelHeader
+            title="2+Bonus line (derived)"
+            subtitle="Top 2 engine-scored mains + the same booster — tracked separately from the official 4+1 prediction"
+            right={
+              <Badge tone={twoPlusBonus.hit == null ? 'neutral' : twoPlusBonus.hit ? 'mint' : 'neutral'}>
+                {twoPlusBonus.hit == null
+                  ? 'Awaiting draw'
+                  : twoPlusBonus.hit
+                    ? 'Strict hit'
+                    : 'No hit'}
+              </Badge>
+            }
+          />
+          <div className="space-y-4 px-5 py-5">
+            <div>
+              <p className="eyebrow">Line</p>
+              <div className="mt-2">
+                <Balls main={twoPlusBonus.main} booster={twoPlusBonus.booster} size="md" />
+              </div>
+            </div>
+            {twoPlusBonus.mainHits != null ? (
+              <p className="text-[12px] text-[var(--text-2)]">
+                Result: {twoPlusBonus.mainHits}/2 chosen mains in the draw · booster{' '}
+                {twoPlusBonus.boosterExact ? 'exact' : 'not exact'}.
+              </p>
+            ) : null}
+            <p className="text-[11.5px] leading-relaxed text-[var(--text-3)]">
+              This derived line does not change the official 4+1 prediction and is not a guarantee. A strict hit
+              requires both chosen mains among the draw&apos;s 6 main numbers and the exact booster. A single 2-main +
+              exact-booster line has a chance of about 1 in{' '}
+              {TWO_PLUS_BONUS_CHANCE.oneIn.toLocaleString('en-GB', { maximumFractionDigits: 1 })} (
+              {formatSmallRate(TWO_PLUS_BONUS_CHANCE.probability)}) per draw.
+            </p>
+          </div>
+        </Card>
+      ) : null}
+
       <div className="grid gap-4 lg:grid-cols-3">
         <Card>
           <PanelHeader title="Historical performance" subtitle={`${label} · recent predictions`} />
           <div className="px-5 py-5">
             <p className="stat-value">{avgHits != null ? avgHits.toFixed(2) : '—'}</p>
             <p className="mt-1 text-[12px] text-[var(--text-3)]">
-              Average main hits across {resolved.length} resolved predictions
+              Average hits (main + booster) across {resolved.length} resolved predictions · chance expectation{' '}
+              {CHANCE.expectedAvgHits.toFixed(3)}
             </p>
             <div className="mt-4 space-y-2">
-              {[4, 3, 2, 1, 0].map((hits) => {
-                const count = resolved.filter((p) => p.mainHits === hits).length;
+              {[5, 4, 3, 2, 1, 0].map((hits) => {
+                const count = resolved.filter((p) => hitsOf(p) === hits).length;
                 const pct = resolved.length ? (count / resolved.length) * 100 : 0;
                 return (
                   <div key={hits} className="flex items-center gap-3">
-                    <span className="mono w-8 text-[11.5px] text-[var(--text-3)]">{hits} hit</span>
+                    <span className="mono w-8 text-[11.5px] text-[var(--text-3)]">{hits} hit{hits === 1 ? '' : 's'}</span>
                     <div className="flex-1">
                       <ProgressBar value={pct} tone={hits >= 3 ? 'mint' : 'gold'} />
                     </div>
@@ -243,41 +290,18 @@ export default function Predictions() {
         </Card>
 
         <Card>
-          <PanelHeader title="Backtest statistics" subtitle="Walk-forward, out-of-sample" right={<TrendingUp size={16} className="text-[var(--text-3)]" />} />
-          {backtest.loading ? (
+          <PanelHeader
+            title="Walk-forward performance"
+            subtitle="Out-of-sample · same engine as the live call"
+            right={<TrendingUp size={16} className="text-[var(--text-3)]" />}
+          />
+          {performance.loading ? (
             <Spinner />
-          ) : !bt ? (
-            <EmptyState title="No backtest yet" description="Backtest results appear once a run has completed." />
+          ) : !perfCmp ? (
+            <EmptyState title="No backtest yet" description="Walk-forward results appear once enough draws are recorded." />
           ) : (
-            <div className="space-y-4 px-5 py-5">
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <p className="eyebrow">Avg hits</p>
-                  <p className="stat-value-sm mt-1">{bt.avgHits.toFixed(3)}</p>
-                </div>
-                <div>
-                  <p className="eyebrow">4-hit rate</p>
-                  <p className="stat-value-sm mt-1">{percent(bt.fourHitRate)}</p>
-                </div>
-                <div>
-                  <p className="eyebrow">Best line</p>
-                  <p className="stat-value-sm mt-1">{bt.bestHits}</p>
-                </div>
-                <div>
-                  <p className="eyebrow">Draws</p>
-                  <p className="stat-value-sm mt-1">{bt.totalPredictions}</p>
-                </div>
-              </div>
-              <div className="card-2 p-3 text-[12px]">
-                <div className="flex justify-between text-[var(--text-2)]">
-                  <span>Engine avg hits</span>
-                  <span className="mono text-[var(--text)]">{bt.avgHits.toFixed(3)}</span>
-                </div>
-                <div className="mt-1.5 flex justify-between text-[var(--text-3)]">
-                  <span>Random baseline</span>
-                  <span className="mono">{bt.randomBaseline.toFixed(3)}</span>
-                </div>
-              </div>
+            <div className="p-5">
+              <ChancePanel metrics={sessionMetrics} compact />
             </div>
           )}
         </Card>
@@ -296,14 +320,6 @@ export default function Predictions() {
             />
           ) : (
             <div className="space-y-4 px-5 py-5">
-                          <div className="flex flex-wrap gap-2">
-                            <Badge tone={activeModel.targetMet ? 'mint' : 'neutral'}>
-                              {activeModel.targetMet ? 'target met' : 'below target'}
-                            </Badge>
-                            {activeModel.candidatesTested != null ? (
-                              <Badge tone="sky">{activeModel.candidatesTested} candidates</Badge>
-                            ) : null}
-                          </div>
                           <div>
                             <p className="eyebrow">Engine weights</p>
                             <div className="mt-3 space-y-2">

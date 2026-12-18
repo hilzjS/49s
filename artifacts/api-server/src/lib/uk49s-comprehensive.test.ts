@@ -10,12 +10,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseRecords, type ScrapeStats } from "./uk49s-scraper";
 import {
+  DEFAULT_EXTENDED_CONFIG,
   DEFAULT_SCORING_WEIGHTS,
   DRAW_TIMES,
   MAIN_COUNT,
   MIN_TRAIN,
+  countMainHits,
   drawToNumbers,
+  isDrawnHit,
+  runSuperHybridBacktest,
+  runWalkForwardValidation,
   scoreNumbers,
+  sortChronological,
+  toSessionDraws,
   type EngineDraw,
   type Uk49sDraw,
 } from "@workspace/db/schema";
@@ -197,6 +204,80 @@ test("Data Integrity: MIN_TRAIN guards short histories", () => {
 
 test("Data Integrity: a prediction line is 4 main numbers", () => {
   assert.equal(MAIN_COUNT, 4);
+});
+
+test("Data Integrity: a predicted main matching the drawn booster counts as a hit", () => {
+  const actualMain = [6, 15, 20, 21, 32, 46];
+  const actualBooster = 29;
+  assert.equal(countMainHits([9, 14, 29, 49], actualMain, actualBooster), 1);
+  assert.equal(countMainHits([9, 14, 28, 49], actualMain, actualBooster), 0);
+  assert.equal(countMainHits([6, 29, 20, 49], actualMain, actualBooster), 3);
+});
+
+test("Data Integrity: the booster pick counts as a hit even when 0/4 main numbers hit", () => {
+  const actualMain = [6, 15, 20, 21, 32, 46];
+  const actualBooster = 29;
+  assert.equal(isDrawnHit(29, actualMain, actualBooster), true);
+  assert.equal(isDrawnHit(6, actualMain, actualBooster), true);
+  assert.equal(isDrawnHit(18, actualMain, actualBooster), false);
+  // 0 main hits + booster hit = 1 total hit
+  const mainHits = countMainHits([9, 14, 28, 49], actualMain, actualBooster);
+  const boosterHit = isDrawnHit(29, actualMain, actualBooster);
+  assert.equal(mainHits + (boosterHit ? 1 : 0), 1);
+});
+
+test("Backtesting: every run scores hits under the unified 5-pick vs 7-ball rule", () => {
+  const draws = createMockDraws();
+  const report = runSuperHybridBacktest(draws);
+  assert.ok(report.testedDraws > 0);
+
+  let totalHits = 0;
+  let fourHits = 0;
+  const distribution = new Array<number>(6).fill(0);
+
+  for (const run of report.runs) {
+    const expectedMainHits = countMainHits(run.predicted, run.actual, run.actual_booster);
+    const expectedBoosterHit = isDrawnHit(run.predicted_booster, run.actual, run.actual_booster);
+    assert.equal(run.mainHits, expectedMainHits);
+    assert.equal(run.boosterHit, expectedBoosterHit);
+
+    const hits = run.mainHits + (run.boosterHit ? 1 : 0);
+    assert.ok(hits >= 0 && hits <= 5);
+    totalHits += hits;
+    if (hits >= 4) fourHits += 1;
+    distribution[hits] += 1;
+
+    assert.ok(run.randomHits >= 0 && run.randomHits <= 4);
+    assert.ok(run.frequencyHits >= 0 && run.frequencyHits <= 4);
+  }
+
+  const expectedAvg = Math.round((totalHits / report.testedDraws) * 1000) / 1000;
+  assert.equal(report.overall.avgHits, expectedAvg);
+  assert.equal(report.overall.fourHitCount, fourHits);
+  assert.deepEqual(
+    report.overall.hitDistribution.map((entry) => entry.lines),
+    distribution,
+  );
+});
+
+test("Walk-forward: OOS metrics match the unified backtest scoring on the same window", async () => {
+  const draws = createMockDraws();
+  const window = 24;
+  const report = await runWalkForwardValidation(draws, { walkForwardWindow: window });
+  const allAsc = sortChronological(toSessionDraws(draws));
+  const oosSlice = allAsc.slice(allAsc.length - window);
+  const direct = runSuperHybridBacktest(draws, {
+    startDate: oosSlice[0]?.draw_date,
+    endDate: oosSlice[oosSlice.length - 1]?.draw_date,
+    extendedConfig: DEFAULT_EXTENDED_CONFIG,
+  });
+
+  assert.ok(report.oosMetrics.testedDraws > 0);
+  assert.equal(report.oosMetrics.testedDraws, direct.testedDraws);
+  assert.equal(report.oosMetrics.avgHits, direct.overall.avgHits);
+  assert.equal(report.oosMetrics.fourHitCount, direct.overall.fourHitCount);
+  assert.equal(report.oosMetrics.boosterRate, direct.overall.boosterRate);
+  assert.deepEqual(report.oosMetrics.hitDistribution, direct.overall.hitDistribution);
 });
 
 console.log("All UK49s comprehensive tests loaded.");
