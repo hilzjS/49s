@@ -1,14 +1,14 @@
 import { useState } from 'react';
 import { Link } from 'wouter';
-import { CalendarClock, Check, CreditCard, Receipt, Wallet as WalletIcon, XCircle } from 'lucide-react';
+import { CalendarClock, Check, CreditCard, Receipt, XCircle } from 'lucide-react';
 import { Badge, Button, Card, EmptyState, PanelHeader, Spinner } from '@/components/ui';
 import { fetchPlans, formatPrice, type Plan } from '@/lib/plans';
-import { changePlan, getMyPayments, getMySubscription } from '@/lib/billing';
+import { getMyPayments, getMySubscription, openBillingPortal } from '@/lib/billing';
 import { useAuth } from '@/lib/auth';
 import { useAsync, formatDate } from '@/lib/useAsync';
 
 export default function Wallet() {
-  const { user, profile, refreshProfile } = useAuth();
+  const { user, profile } = useAuth();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -27,23 +27,14 @@ export default function Wallet() {
   const sub = subscription.data;
   const isPaid = (profile?.plan_id ?? 'free') !== 'free';
 
-  // Calculate balance (credits) based on subscription
-  // For now, this is a placeholder - in a real app this would come from the database
-  const balance = isPaid ? Math.max(0, 100 - (payments.data?.length ?? 0) * 10) : 0;
-
-  async function cancel() {
-    if (!user) return;
-    const freePlan = planList.find((p) => p.id === 'free');
-    if (!freePlan) return;
+  async function openPortal() {
     setBusy(true);
     setError(null);
-    const { error: cancelError } = await changePlan(user.id, freePlan);
-    setBusy(false);
-    if (cancelError) setError(cancelError);
-    else {
-      await refreshProfile();
-      subscription.reload();
-      payments.reload();
+    try {
+      await openBillingPortal();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not open the billing portal');
+      setBusy(false);
     }
   }
 
@@ -120,11 +111,11 @@ export default function Wallet() {
                 <Link href="/app/plans">
                   <Button>Upgrade</Button>
                 </Link>
-                <Link href="/app/plans">
-                  <Button variant="secondary">Change plan</Button>
-                </Link>
+                <Button variant="secondary" onClick={openPortal} loading={busy}>
+                  Manage billing
+                </Button>
                 {isPaid ? (
-                  <Button variant="ghost" onClick={cancel} loading={busy}>
+                  <Button variant="ghost" onClick={openPortal} loading={busy}>
                     <XCircle size={15} /> Cancel subscription
                   </Button>
                 ) : null}
@@ -149,8 +140,10 @@ export default function Wallet() {
               <p className="mt-1.5 text-[13px] capitalize text-[var(--text)]">{profile?.plan_id ?? 'free'}</p>
             </div>
             <div>
-              <p className="eyebrow">Balance</p>
-              <p className="mt-1.5 text-[13px] text-[var(--text)]">{balance} credits</p>
+              <p className="eyebrow">Renewal date</p>
+              <p className="mt-1.5 text-[13px] text-[var(--text)]">
+                {isPaid ? formatDate(sub?.current_period_end) : '—'}
+              </p>
             </div>
             <div>
               <p className="eyebrow">Payments</p>

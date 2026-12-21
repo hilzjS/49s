@@ -2,6 +2,7 @@ import express, { type Express } from "express";
 import cors from "cors";
 import pinoHttp from "pino-http";
 import router from "./routes";
+import { stripeWebhookHandler } from "./routes/billing";
 import { logger } from "./lib/logger";
 
 const app: Express = express();
@@ -26,6 +27,10 @@ app.use(
   }),
 );
 app.use(cors());
+
+// Stripe webhook must consume the RAW body before the JSON parser runs.
+app.use("/api/stripe/webhook", express.raw({ type: "application/json" }), stripeWebhookHandler);
+
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 

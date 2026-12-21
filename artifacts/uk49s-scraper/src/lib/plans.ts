@@ -35,7 +35,7 @@ export const FALLBACK_PLANS: Plan[] = [
     name: 'Pro',
     tagline: 'For the serious analyst',
     price_cents: 1499,
-    currency: 'GBP',
+    currency: 'USD',
     interval: 'month',
     features: [
       'Everything in Free',
@@ -53,7 +53,7 @@ export const FALLBACK_PLANS: Plan[] = [
     name: 'VIP',
     tagline: 'Maximum insight and control',
     price_cents: 3999,
-    currency: 'GBP',
+    currency: 'USD',
     interval: 'month',
     features: [
       'Everything in Pro',

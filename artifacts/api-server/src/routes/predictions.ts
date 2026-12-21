@@ -17,8 +17,7 @@ import {
 } from "../lib/prediction-service";
 import { generateFlipFlopPrediction } from "../lib/superhybrid-service";
 import { updateLatestDraws } from "../lib/ingestion-service";
-import { MAIN_COUNT, userSubscriptions, type DrawType } from "@workspace/db/schema";
-import { eq } from "drizzle-orm";
+import { MAIN_COUNT, type DrawType } from "@workspace/db/schema";
 import { logger } from "../lib/logger";
 
 const router: IRouter = Router();
@@ -75,41 +74,6 @@ router.post("/generate", async (req: Request, res: Response) => {
   } catch (error) {
     logger.error({ error, drawType }, "Failed to generate prediction");
     res.status(500).json({ success: false, error: "Failed to generate prediction" });
-  }
-});
-
-// Sync user plan from Supabase profile to local DB
-router.post("/sync-plan", async (req: Request, res: Response) => {
-  const { userId, planId } = req.body;
-
-  if (!userId) {
-    res.status(400).json({ error: "userId is required" });
-    return;
-  }
-
-  try {
-    // Upsert the user's plan into the local subscriptions table
-    const [existing] = await db
-      .select({ id: userSubscriptions.id })
-      .from(userSubscriptions)
-      .where(eq(userSubscriptions.userId, userId))
-      .limit(1);
-
-    if (existing) {
-      await db
-        .update(userSubscriptions)
-        .set({ planId, updatedAt: new Date() })
-        .where(eq(userSubscriptions.userId, userId));
-    } else {
-      await db
-        .insert(userSubscriptions)
-        .values({ userId, planId, createdAt: new Date(), updatedAt: new Date() });
-    }
-
-    res.json({ success: true, message: "Plan synced successfully" });
-  } catch (error) {
-    logger.error({ error, userId }, "Failed to sync user plan");
-    res.status(500).json({ success: false, error: "Failed to sync plan" });
   }
 });
 

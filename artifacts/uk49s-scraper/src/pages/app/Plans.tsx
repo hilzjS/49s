@@ -2,35 +2,33 @@ import { useState } from 'react';
 import { Check, Rocket, Sparkles } from 'lucide-react';
 import { Badge, Button, Card, Spinner } from '@/components/ui';
 import { fetchPlans, formatPrice, type Plan } from '@/lib/plans';
-import { changePlan } from '@/lib/billing';
+import { openBillingPortal, startCheckout } from '@/lib/billing';
 import { useAuth } from '@/lib/auth';
 import { useAsync } from '@/lib/useAsync';
 
 export default function Plans() {
-  const { user, profile, refreshProfile } = useAuth();
+  const { user, profile } = useAuth();
   const plans = useAsync(() => fetchPlans(), []);
   const [busy, setBusy] = useState<string | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const currentPlanId = profile?.plan_id ?? 'free';
+  const wasCanceled = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('canceled');
 
   async function choose(plan: Plan) {
     if (!user) return;
     setBusy(plan.id);
-    setMessage(null);
     setError(null);
-    const { error: changeError } = await changePlan(user.id, plan);
-    setBusy(null);
-    if (changeError) {
-      setError(changeError);
-    } else {
-      await refreshProfile();
-      setMessage(
-        plan.id === 'free'
-          ? 'Your subscription has been cancelled and moved to the Free plan.'
-          : `You are now subscribed to the ${plan.name} plan.`,
-      );
+    try {
+      if (plan.price_cents > 0) {
+        await startCheckout(plan);
+      } else if (currentPlanId !== 'free') {
+        // Downgrade happens through the Stripe billing portal.
+        await openBillingPortal();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Something went wrong — please try again');
+      setBusy(null);
     }
   }
 
@@ -44,9 +42,9 @@ export default function Plans() {
         </p>
       </div>
 
-      {message ? (
-        <div className="rounded-lg border border-[var(--mint)]/40 bg-[var(--mint)]/10 px-4 py-3 text-[12.5px] text-[#9ff0d0]">
-          {message}
+      {wasCanceled ? (
+        <div className="rounded-lg border border-[var(--coral)]/40 bg-[var(--coral)]/10 px-4 py-3 text-[12.5px] text-[#ffc0b8]">
+          Checkout was cancelled — your plan has not changed.
         </div>
       ) : null}
       {error ? (
@@ -105,11 +103,17 @@ export default function Plans() {
                   className="mt-6"
                   block
                   variant={isCurrent ? 'ghost' : highlight ? 'primary' : 'secondary'}
-                  disabled={isCurrent}
+                  disabled={isCurrent || !user}
                   loading={busy === plan.id}
                   onClick={() => choose(plan)}
                 >
-                  {isCurrent ? 'Your current plan' : plan.price_cents === 0 ? 'Switch to Free' : `Choose ${plan.name}`}
+                  {isCurrent
+                    ? 'Your current plan'
+                    : plan.price_cents === 0
+                      ? currentPlanId !== 'free'
+                        ? 'Cancel in billing portal'
+                        : 'You are on Free'
+                      : `Choose ${plan.name}`}
                 </Button>
               </Card>
             );
@@ -120,8 +124,9 @@ export default function Plans() {
       <div className="card-2 flex items-start gap-3 p-4">
         <Sparkles size={17} className="mt-0.5 shrink-0 text-[var(--gold)]" />
         <p className="text-[12px] leading-relaxed text-[var(--text-2)]">
-          Plan changes take effect immediately. This environment models subscriptions inside the platform
-          database; connect a payment provider to collect real payments.
+          Payments are processed securely by Stripe. Subscriptions renew automatically and can be
+          cancelled anytime from the billing portal — your plan stays active until the end of the
+          paid period.
         </p>
       </div>
     </div>

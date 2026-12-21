@@ -3,12 +3,12 @@ import { Link } from 'wouter';
 import { CalendarClock, Check, CreditCard, Receipt, XCircle } from 'lucide-react';
 import { Badge, Button, Card, EmptyState, PanelHeader, Spinner } from '@/components/ui';
 import { fetchPlans, formatPrice, type Plan } from '@/lib/plans';
-import { changePlan, getMyPayments, getMySubscription } from '@/lib/billing';
+import { getMyPayments, getMySubscription, openBillingPortal } from '@/lib/billing';
 import { useAuth } from '@/lib/auth';
 import { useAsync, formatDate } from '@/lib/useAsync';
 
 export default function Subscription() {
-  const { user, profile, refreshProfile } = useAuth();
+  const { user, profile } = useAuth();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -26,20 +26,17 @@ export default function Subscription() {
   const currentPlan = planList.find((p) => p.id === (profile?.plan_id ?? 'free'));
   const sub = subscription.data;
   const isPaid = (profile?.plan_id ?? 'free') !== 'free';
+  const justPaid =
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('success');
 
-  async function cancel() {
-    if (!user) return;
-    const freePlan = planList.find((p) => p.id === 'free');
-    if (!freePlan) return;
+  async function openPortal() {
     setBusy(true);
     setError(null);
-    const { error: cancelError } = await changePlan(user.id, freePlan);
-    setBusy(false);
-    if (cancelError) setError(cancelError);
-    else {
-      await refreshProfile();
-      subscription.reload();
-      payments.reload();
+    try {
+      await openBillingPortal();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not open the billing portal');
+      setBusy(false);
     }
   }
 
@@ -51,6 +48,11 @@ export default function Subscription() {
         <p className="mt-1 text-[13px] text-[var(--text-3)]">Manage your subscription and view payment history.</p>
       </div>
 
+      {justPaid ? (
+        <div className="rounded-lg border border-[var(--mint)]/40 bg-[var(--mint)]/10 px-4 py-3 text-[12.5px] text-[#9ff0d0]">
+          Payment received — your plan will activate within a few seconds. Refresh if it hasn't updated.
+        </div>
+      ) : null}
       {error ? (
         <div className="rounded-lg border border-[var(--coral)]/40 bg-[var(--coral)]/10 px-4 py-3 text-[12.5px] text-[#ffc0b8]">
           {error}
@@ -116,11 +118,11 @@ export default function Subscription() {
                 <Link href="/app/plans">
                   <Button>Upgrade</Button>
                 </Link>
-                <Link href="/app/plans">
-                  <Button variant="secondary">Change plan</Button>
-                </Link>
+                <Button variant="secondary" onClick={openPortal} loading={busy}>
+                  Manage billing
+                </Button>
                 {isPaid ? (
-                  <Button variant="ghost" onClick={cancel} loading={busy}>
+                  <Button variant="ghost" onClick={openPortal} loading={busy}>
                     <XCircle size={15} /> Cancel subscription
                   </Button>
                 ) : null}

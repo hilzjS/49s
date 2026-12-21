@@ -22,12 +22,6 @@ export interface Payment {
   created_at: string;
 }
 
-function addDays(iso: string, days: number): string {
-  const date = new Date(iso);
-  date.setDate(date.getDate() + days);
-  return date.toISOString();
-}
-
 export async function getMySubscription(userId: string): Promise<Subscription | null> {
   const { data } = await supabase
     .from('subscriptions')
@@ -48,67 +42,38 @@ export async function getMyPayments(userId: string): Promise<Payment[]> {
   return (data as Payment[]) ?? [];
 }
 
-export async function changePlan(userId: string, plan: Plan): Promise<{ error: string | null }> {
-  const now = new Date().toISOString();
-  const { data: existing, error: findError } = await supabase
-    .from('subscriptions')
-    .select('id')
-    .eq('user_id', userId)
-    .order('created_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
+/**
+ * Calls a billing endpoint on the API server with the user's Supabase access
+ * token. The API (not the browser) talks to Stripe; paid entitlements can
+ * only be changed by the Stripe webhook.
+ */
+async function billingRequest(path: string, body: unknown): Promise<{ url: string }> {
+  const { data } = await supabase.auth.getSession();
+  const token = data.session?.access_token;
+  if (!token) throw new Error('Sign in required');
 
-  if (findError) return { error: findError.message };
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(body),
+  });
+  const json = (await response.json().catch(() => null)) as { url?: string; error?: string } | null;
+  if (!response.ok) throw new Error(json?.error ?? 'Request failed — please try again');
+  if (!json?.url) throw new Error('No checkout URL returned — please try again');
+  return { url: json.url };
+}
 
-  let subscriptionId: string | null = (existing as { id: string } | null)?.id ?? null;
+/** Redirects to Stripe Checkout for a paid plan. */
+export async function startCheckout(plan: Plan): Promise<void> {
+  const { url } = await billingRequest('/api/billing/checkout', { planId: plan.id });
+  window.location.href = url;
+}
 
-  if (plan.id === 'free') {
-    if (subscriptionId) {
-      await supabase
-        .from('subscriptions')
-        .update({ status: 'canceled', cancel_at_period_end: true, updated_at: now })
-        .eq('id', subscriptionId);
-    }
-  } else if (subscriptionId) {
-    const { error } = await supabase
-      .from('subscriptions')
-      .update({
-        plan_id: plan.id,
-        status: 'active',
-        cancel_at_period_end: false,
-        current_period_start: now,
-        current_period_end: addDays(now, 30),
-        updated_at: now,
-      })
-      .eq('id', subscriptionId);
-    if (error) return { error: error.message };
-  } else {
-    const { data: inserted, error } = await supabase
-      .from('subscriptions')
-      .insert({ user_id: userId, plan_id: plan.id, status: 'active' })
-      .select('id')
-      .maybeSingle();
-    if (error) return { error: error.message };
-    subscriptionId = (inserted as { id: string } | null)?.id ?? null;
-  }
-
-  const { error: profileError } = await supabase
-    .from('profiles')
-    .update({ plan_id: plan.id, updated_at: now })
-    .eq('id', userId);
-  if (profileError) return { error: profileError.message };
-
-  if (plan.id !== 'free' && plan.price_cents > 0) {
-    await supabase.from('payments').insert({
-      user_id: userId,
-      subscription_id: subscriptionId,
-      plan_id: plan.id,
-      amount_cents: plan.price_cents,
-      currency: plan.currency,
-      status: 'succeeded',
-      description: `${plan.name} plan — ${plan.interval}`,
-    });
-  }
-
-  return { error: null };
+/** Redirects to the Stripe billing portal (upgrade, cancel, payment methods). */
+export async function openBillingPortal(): Promise<void> {
+  const { url } = await billingRequest('/api/billing/portal', {});
+  window.location.href = url;
 }
