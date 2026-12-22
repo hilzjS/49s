@@ -76,6 +76,20 @@ async function adminPost<T>(path: string, body: unknown): Promise<T> {
   return request<T>(path, { method: 'POST', headers, body: JSON.stringify(body) });
 }
 
+async function adminGet<T>(path: string): Promise<T> {
+  const headers: Record<string, string> = {};
+  const key = getAdminKey();
+  if (key) headers['x-admin-key'] = key;
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    if (token) headers.Authorization = `Bearer ${token}`;
+  } catch {
+    // Fall back to the admin key header when session lookup is unavailable.
+  }
+  return request<T>(path, { headers });
+}
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -170,6 +184,8 @@ export interface SuperHybridConfig {
   weights: SuperHybridWeights;
   lookback: number;
   createdAt: string | null;
+  /** "ensemble" = Strategy 2 (mean of all variant weights); "variant" = the stored weights. */
+  mode?: 'ensemble' | 'variant';
 }
 
 export interface SuperHybridSource {
@@ -200,6 +216,8 @@ export interface SuperHybridLivePrediction {
   cycle: { sourceSession: DrawType; sourceDate: string; targetSession: DrawType; targetDate: string };
   /** `${targetDate}|${targetSession}` — the natural dedupe key for this step. */
   cycleKey: string;
+  /** Scoring mode of the live call: "ensemble" (Strategy 2) or "variant". */
+  mode?: 'ensemble' | 'variant';
 }
 
 export interface CoverageLine {
@@ -404,6 +422,37 @@ export interface TailSearchReport {
   warning: string;
 }
 
+/** One candidate's Strategy 2 auto-tuner row: OOS metrics plus z-scores. */
+export interface TuningCandidateResult extends TailSearchCandidateResult {
+  /** Standardised difference from the chance-level mean on the OOS window. */
+  zVsChance: number;
+  /** Standardised difference from the live ensemble on the same OOS draws. */
+  zVsLive: number | null;
+}
+
+export interface TuningRecommendation {
+  action: 'keep' | 'promote';
+  candidateId: string | null;
+  label: string | null;
+  z: number | null;
+  reason: string;
+}
+
+export interface TuningRun {
+  id: number;
+  createdAt: string;
+  liveMode: 'ensemble' | 'variant';
+  liveLabel: string;
+  liveWeights: SuperHybridWeights;
+  windows: {
+    search: { startDate: string | null; endDate: string | null; testedDraws: number };
+    oos: { startDate: string | null; endDate: string | null; testedDraws: number };
+  };
+  candidates: TuningCandidateResult[];
+  recommendation: TuningRecommendation;
+  applied: { candidateId: string; label: string; at: string } | null;
+}
+
 export interface ScrapeRun {
   id: number;
   drawType: DrawType;
@@ -527,6 +576,15 @@ export const api = {
     }),
   runFourHitSearch: () =>
     adminPost<{ success: boolean; report: TailSearchReport }>('/api/superhybrid/tail-search', {}),
+  // Strategy 2 auto-tuner (suggest-only; nothing changes the live call until approved)
+  getLatestTuning: () => adminGet<{ success: boolean; run: TuningRun | null }>('/api/superhybrid/tuning/latest'),
+  runTuningEvaluation: () =>
+    adminPost<{ success: boolean; run: TuningRun }>('/api/superhybrid/tuning/evaluate', {}),
+  approveTuning: (candidateId: string) =>
+    adminPost<{ success: boolean; config: { lunchtime: SuperHybridConfig; teatime: SuperHybridConfig }; run: TuningRun | null }>(
+      '/api/superhybrid/tuning/approve',
+      { candidateId },
+    ),
 
   // -------------------------------------------------------------------------
   // Admin write endpoints (require the server-side ADMIN_API_KEY)

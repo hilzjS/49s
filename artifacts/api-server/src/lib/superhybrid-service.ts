@@ -40,6 +40,7 @@ import {
   buildSuperHybridPrediction,
   buildSuperHybridCoveragePrediction,
   deriveTwoPlusBonusLine,
+  ensembleAverageWeights,
   addDaysIso,
   MIN_TRAIN,
   type Direction,
@@ -71,6 +72,16 @@ export interface SuperHybridConfig {
   weights: SuperHybridWeights;
   lookback: number;
   createdAt: Date | null;
+  /**
+   * Scoring mode of the live call. "ensemble" (Strategy 2) scores with the
+   * mean of every variant's weights; "variant" uses the configured weights.
+   */
+  mode: "ensemble" | "variant";
+}
+
+/** The weights the live call actually scores with, given the config mode. */
+export function weightsForMode(config: Pick<SuperHybridConfig, "mode" | "weights">): SuperHybridWeights {
+  return config.mode === "ensemble" ? ensembleAverageWeights() : config.weights;
 }
 
 export interface SuperHybridLivePrediction {
@@ -94,6 +105,8 @@ export interface SuperHybridLivePrediction {
   cycle: { sourceSession: DrawType; sourceDate: string; targetSession: DrawType; targetDate: string };
   /** `${targetDate}|${targetSession}` — the natural dedupe key for this step. */
   cycleKey: string;
+  /** Scoring mode of the live call: "ensemble" (Strategy 2) or "variant". */
+  mode?: SuperHybridConfig["mode"];
 }
 
 const SESSION_LABEL: Record<DrawType, string> = { lunchtime: "LUNCH", teatime: "TEA" };
@@ -204,6 +217,17 @@ function parseWeights(description: string | null): SuperHybridWeights {
     return weights;
   } catch {
     return DEFAULT_SUPERHYBRID_WEIGHTS;
+  }
+}
+
+/** Scoring mode stored in the description JSON ("ensemble" = Strategy 2). */
+function parseMode(description: string | null): SuperHybridConfig["mode"] {
+  if (!description) return "variant";
+  try {
+    const parsed = JSON.parse(description) as { mode?: string };
+    return parsed.mode === "ensemble" ? "ensemble" : "variant";
+  } catch {
+    return "variant";
   }
 }
 
@@ -328,6 +352,7 @@ export async function getSuperHybridConfig(drawType: DrawType): Promise<SuperHyb
     weights: parseWeights(row?.description ?? null),
     lookback: row?.lookbackWindow ?? 90,
     createdAt: row?.createdAt ?? null,
+    mode: parseMode(row?.description ?? null),
   };
 }
 
@@ -388,10 +413,13 @@ export async function getSuperHybridExtendedConfig(drawType: DrawType): Promise<
 
 /**
  * Replaces the live engine weights for both sessions (admin-initiated only).
- * Clears the cached walk-forward report and re-warms it with the new weights.
+ * `mode` selects the scoring mode: "variant" (the given weights) or "ensemble"
+ * (Strategy 2 — the mean of every variant's weights; `weights` is recorded for
+ * display). Clears the cached walk-forward report and re-warms it.
  */
 export async function updateSuperHybridWeights(
   weights: SuperHybridWeights,
+  mode: SuperHybridConfig["mode"] = "variant",
 ): Promise<{ lunchtime: SuperHybridConfig; teatime: SuperHybridConfig }> {
   for (const drawType of ["lunchtime", "teatime"] as DrawType[]) {
     await getSuperHybridConfig(drawType);
@@ -409,6 +437,7 @@ export async function updateSuperHybridWeights(
       }
     }
     description.weights = weights;
+    description.mode = mode;
     if (description.directionWeights) {
       description.directionWeights = { LUNCH_TO_TEA: weights, TEA_TO_LUNCH: weights };
     }
@@ -455,7 +484,7 @@ export async function getSuperHybridNextPrediction(): Promise<
     before,
     targetType,
     targetDate,
-    weights: config.weights,
+    weights: weightsForMode(config),
   });
 
   if (!prediction || prediction.numbers.length < 4 || prediction.bonus_numbers.length === 0) {
@@ -486,6 +515,7 @@ export async function getSuperHybridNextPrediction(): Promise<
       ),
       version: config.version,
       modelConfigId: config.id,
+      mode: config.mode,
       sourceLabel: `Predicting ${SESSION_LABEL[targetType]} — Source: ${SESSION_LABEL[source.drawType]} ${source.draw_date}`,
       cycle: {
         sourceSession: source.drawType,
@@ -556,7 +586,7 @@ export async function getSuperHybridCoverage(
       before,
       targetType,
       targetDate,
-      weights: config.weights,
+      weights: weightsForMode(config),
       lines: COVERAGE_MAX_LINES,
     });
     if (predictions.length === 0) {
@@ -619,6 +649,17 @@ function storedWeights(componentScores: string | null): Partial<SuperHybridWeigh
   if (!componentScores) return null;
   try {
     return (JSON.parse(componentScores) as { weights?: Partial<SuperHybridWeights> }).weights ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Scoring mode recorded on a stored engine row ("ensemble" = Strategy 2). */
+function storedMode(componentScores: string | null): SuperHybridConfig["mode"] | null {
+  if (!componentScores) return null;
+  try {
+    const parsed = JSON.parse(componentScores) as { mode?: string };
+    return parsed.mode === "ensemble" ? "ensemble" : "variant";
   } catch {
     return null;
   }
@@ -755,13 +796,14 @@ export async function generateFlipFlopPrediction(userId?: string): Promise<FlipF
     .limit(1);
 
   // Build the call with the same pure function the walk-forward backtest
-  // scores, using the SuperHybrid config's weights.
+  // scores, using the live config's scoring mode (ensemble = Strategy 2).
   const config = await getSuperHybridConfig(targetType);
+  const liveWeights = weightsForMode(config);
   const prediction = buildSuperHybridPrediction({
     before,
     targetType,
     targetDate,
-    weights: config.weights,
+    weights: liveWeights,
   });
   const best4 = prediction?.numbers ?? [];
   const booster = prediction?.bonus_numbers[0];
@@ -790,8 +832,9 @@ export async function generateFlipFlopPrediction(userId?: string): Promise<FlipF
       strategy: SUPERHYBRID_STRATEGY,
       engine: SUPERHYBRID_ENGINE,
       version: config.version,
+      mode: config.mode,
       source: sourceRef,
-      weights: config.weights,
+      weights: liveWeights,
       contributions: prediction.contributions,
       confidence: prediction.confidence,
       support: prediction.support,
@@ -808,7 +851,8 @@ export async function generateFlipFlopPrediction(userId?: string): Promise<FlipF
       const stalePendingEngine =
         row.status === "pending" &&
         isEngineRow(row.componentScores) &&
-        (!sameWeights(storedWeights(row.componentScores), config.weights) ||
+        (storedMode(row.componentScores) !== config.mode ||
+          !sameWeights(storedWeights(row.componentScores), liveWeights) ||
           row.predictedMain1 !== values.predictedMain1 ||
           row.predictedMain2 !== values.predictedMain2 ||
           row.predictedMain3 !== values.predictedMain3 ||
@@ -926,7 +970,7 @@ let performanceCache: { key: string; promise: Promise<SuperHybridPerformanceRepo
 const PERFORMANCE_WINDOW_DAYS = 365;
 
 /** Cheap fingerprint of the draw table: changes whenever any draw is added or edited. */
-async function datasetState(): Promise<{ key: string; latestDate: string | null }> {
+export async function datasetState(): Promise<{ key: string; latestDate: string | null }> {
   const [row] = await db
     .select({
       total: sql<number>`count(*)::int`,
@@ -958,7 +1002,10 @@ export async function getSuperHybridPerformance(): Promise<SuperHybridPerformanc
       db.select().from(uk49sDraws),
       getSuperHybridConfig("lunchtime"),
     ]);
-    const report = await runSuperHybridBacktestAsync(draws, { weights: config.weights, startDate });
+    const report = await runSuperHybridBacktestAsync(draws, {
+      weights: weightsForMode(config),
+      startDate,
+    });
     return {
       strategy: report.strategy,
       version: report.version,

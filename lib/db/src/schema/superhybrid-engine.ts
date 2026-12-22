@@ -1045,6 +1045,17 @@ export function buildSuperHybridPrediction(opts: BuildSuperHybridOptions): Super
 }
 
 /**
+ * Strategy 2 live call: the ensemble. Every candidate weight set scores the
+ * same component vectors; `combineComponents` and `scoreNumbers` are linear in
+ * their weights, so the per-number ensemble score is exactly the mean of every
+ * variant's per-number score. This runs through the identical prediction path
+ * with those averaged weights — same 4+1 output, same deterministic seeds.
+ */
+export function buildSuperHybridEnsemblePrediction(opts: BuildSuperHybridOptions): SuperHybridPrediction | null {
+  return buildSuperHybridPrediction({ ...opts, weights: ensembleAverageWeights() });
+}
+
+/**
  * Coverage mode: N lines for one target, each line's numbers excluded from the
  * next so the lines are disjoint and spread across the pool. Every line has
  * the same per-line odds; more distinct lines is the only honest way to raise
@@ -1153,6 +1164,8 @@ export interface SuperHybridBacktestOptions {
   maxTests?: number;
   /** Extended config for direction-specific weights and conditional flip-flop. */
   extendedConfig?: SuperHybridExtendedConfig;
+  /** Score with the Strategy 2 ensemble (mean of all variant weights) instead of `weights`. */
+  ensemble?: boolean;
 }
 
 /** Top-N numbers by historical count (deterministic frequency baseline). */
@@ -1429,7 +1442,9 @@ export function runSuperHybridBacktest(
   draws: Uk49sDraw[],
   options: SuperHybridBacktestOptions = {},
 ): SuperHybridReport {
-  const weights = options.weights ?? DEFAULT_SUPERHYBRID_WEIGHTS;
+  const weights = options.ensemble
+    ? ensembleAverageWeights()
+    : options.weights ?? DEFAULT_SUPERHYBRID_WEIGHTS;
   const maxTests = options.maxTests ?? SUPERHYBRID_MAX_TESTS;
   const allAsc = sortChronological(toSessionDraws(draws));
   const runs: SuperHybridRun[] = [];
@@ -1496,7 +1511,9 @@ export async function runSuperHybridBacktestAsync(
   draws: Uk49sDraw[],
   options: SuperHybridBacktestOptions = {},
 ): Promise<SuperHybridReport> {
-  const weights = options.weights ?? DEFAULT_SUPERHYBRID_WEIGHTS;
+  const weights = options.ensemble
+    ? ensembleAverageWeights()
+    : options.weights ?? DEFAULT_SUPERHYBRID_WEIGHTS;
   const maxTests = options.maxTests ?? SUPERHYBRID_MAX_TESTS;
   const allAsc = sortChronological(toSessionDraws(draws));
   const runs: SuperHybridRun[] = [];
@@ -1603,6 +1620,34 @@ export const TAIL_SEARCH_CANDIDATES: TailSearchCandidate[] = [
   { id: "equal-diversified", label: "Equal weights (diversified)", weights: tailWeights(0.143, 0.143, 0.143, 0.143, 0.143, 0.143, 0.143, 0), selection: "diversified" },
 ];
 
+/**
+ * Mean of the candidate weight sets — the Strategy 2 ensemble scoring.
+ * `combineComponents` is linear in its weights, so averaging the weights is
+ * mathematically identical to averaging every variant's per-number score.
+ * Duplicate sets (weighted/diversified pairs share weights) count once.
+ */
+export function ensembleAverageWeights(
+  candidates: readonly { weights: SuperHybridWeights }[] = TAIL_SEARCH_CANDIDATES,
+): SuperHybridWeights {
+  const seen = new Set<string>();
+  const members: SuperHybridWeights[] = [];
+  for (const candidate of candidates) {
+    const key = SUPERHYBRID_WEIGHT_ORDER.map((k) => candidate.weights[k].toFixed(6)).join(",");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    members.push(candidate.weights);
+  }
+  const average = { ...DEFAULT_SUPERHYBRID_WEIGHTS };
+  for (const key of SUPERHYBRID_WEIGHT_ORDER) {
+    average[key] = members.reduce((acc, weights) => acc + weights[key], 0) / Math.max(1, members.length);
+  }
+  return average;
+}
+
+/** The Strategy 2 candidate: every variant's scoring, averaged. */
+export const ENSEMBLE_CANDIDATE_ID = "ensemble";
+export const ENSEMBLE_LABEL = "Ensemble (Strategy 2 — live)";
+
 function tailExtendedConfig(candidate: TailSearchCandidate): SuperHybridExtendedConfig | undefined {
   if (candidate.selection !== "diversified") return undefined;
   return {
@@ -1704,7 +1749,18 @@ export async function runTailWeightSearch(
   draws: Uk49sDraw[],
   options: TailSearchOptions = {},
 ): Promise<TailSearchReport> {
-  const candidates = options.candidates ?? TAIL_SEARCH_CANDIDATES;
+  const baseCandidates = options.candidates ?? TAIL_SEARCH_CANDIDATES;
+  // The ensemble (Strategy 2) is evaluated on the exact same windows so the
+  // report always contains the live call's own candidate.
+  const candidates = [
+    ...baseCandidates,
+    {
+      id: ENSEMBLE_CANDIDATE_ID,
+      label: ENSEMBLE_LABEL,
+      weights: ensembleAverageWeights(baseCandidates),
+      selection: "weighted" as const,
+    },
+  ];
   const allAsc = sortChronological(toSessionDraws(draws));
   const searchWindow = Math.max(1, Math.floor(options.searchWindow ?? TAIL_SEARCH_DEFAULT_WINDOW));
   const oosWindow = Math.max(1, Math.floor(options.oosWindow ?? TAIL_SEARCH_DEFAULT_OOS));
@@ -1762,7 +1818,8 @@ export async function runTailWeightSearch(
     ...candidates[candidateIndex],
     rank: position + 1,
     isBest: position === 0,
-    isDefault: candidateIndex === 0,
+    // The live call is the ensemble (Strategy 2), not the code's DEFAULT weights.
+    isDefault: candidates[candidateIndex].id === ENSEMBLE_CANDIDATE_ID,
     search: searchMetrics[candidateIndex],
     oos: oosMetrics[candidateIndex],
   }));
@@ -1776,7 +1833,7 @@ export async function runTailWeightSearch(
     windows,
     candidates: results,
     bestId: results[0]?.id ?? "",
-    defaultId: candidates[0]?.id ?? "",
+    defaultId: candidates.find((c) => c.id === ENSEMBLE_CANDIDATE_ID)?.id ?? candidates[0]?.id ?? "",
     warning:
       "Lottery draws are random: hits include the booster (every predicted pick — 4 main + booster — counts when it matches any of the 7 drawn balls), so a fixed 5-pick line has roughly a 1 in 1,279 chance of 4+ hits (4 main numbers alone is 1 in 14,125) and no weighting changes that. Across a few hundred draws the expected number of 4+ hits is near zero, so the search ranking is mostly noise — judge candidates by the held-out OOS window, and expect chance level. Nothing here changes the active model.",
   };

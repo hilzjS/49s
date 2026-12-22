@@ -38,6 +38,11 @@ import {
   runAblationBacktest,
   runWalkForwardValidation as runWalkForwardValidationService,
 } from "../lib/superhybrid-service";
+import {
+  applyApprovedTuning,
+  getLatestTuningRun,
+  runTuningEvaluation,
+} from "../lib/tuning-service";
 
 const router: IRouter = Router();
 
@@ -179,6 +184,52 @@ router.post("/tail-search", requireAdmin, async (_req: Request, res: Response) =
   } catch (error) {
     logger.error({ error }, "4-hit tail weight search failed");
     res.status(500).json({ success: false, error: "4-hit tail weight search failed" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Strategy 2 auto-tuner (suggest-only; changes apply only on owner approval)
+// ---------------------------------------------------------------------------
+
+// Admin-only: latest stored evaluation run (null until the first one).
+router.get("/tuning/latest", requireAdmin, async (_req: Request, res: Response) => {
+  try {
+    const run = await getLatestTuningRun();
+    res.json({ success: true, run });
+  } catch (error) {
+    logger.error({ error }, "Failed to get latest tuning run");
+    res.status(500).json({ success: false, error: "Failed to get latest tuning run" });
+  }
+});
+
+// Admin-only: run the Strategy 2 evaluation now. Suggests only — the live
+// config is never written here.
+router.post("/tuning/evaluate", requireAdmin, async (_req: Request, res: Response) => {
+  try {
+    const run = await runTuningEvaluation();
+    res.json({ success: true, run });
+  } catch (error) {
+    logger.error({ error }, "Strategy 2 tuning evaluation failed");
+    res.status(500).json({ success: false, error: "Strategy 2 tuning evaluation failed" });
+  }
+});
+
+// Admin-only: apply an evaluated candidate as the live call. This is the only
+// place a tuning suggestion can change the engine config, and the approval is
+// recorded on the evaluation row.
+router.post("/tuning/approve", requireAdmin, async (req: Request, res: Response) => {
+  const candidateId = typeof req.body?.candidateId === "string" ? req.body.candidateId : "";
+  if (!candidateId) {
+    res.status(400).json({ error: "candidateId is required" });
+    return;
+  }
+  try {
+    const { config, run } = await applyApprovedTuning(candidateId);
+    res.json({ success: true, config, run });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Tuning approval failed";
+    logger.error({ error, candidateId }, "Strategy 2 tuning approval failed");
+    res.status(400).json({ success: false, error: message });
   }
 });
 

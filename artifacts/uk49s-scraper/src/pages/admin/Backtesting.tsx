@@ -15,6 +15,7 @@ import {
   type WalkForwardReport,
   type DiagnosticsReport,
   type TailSearchReport,
+  type TuningRun,
 } from '@/lib/api';
 import { useAsync, formatDate } from '@/lib/useAsync';
 import {
@@ -946,7 +947,7 @@ function TailSearchResult({ report }: { report: TailSearchReport }) {
                   <div className="flex flex-wrap items-center gap-2">
                     <span>{c.label}</span>
                     {c.isBest ? <Badge tone="gold">Search winner</Badge> : null}
-                    {c.isDefault ? <Badge tone="sky">Live default</Badge> : null}
+                    {c.isDefault ? <Badge tone="sky">Live now</Badge> : null}
                   </div>
                 </td>
                 <td className="mono whitespace-nowrap text-right">
@@ -976,7 +977,7 @@ function TailSearchResult({ report }: { report: TailSearchReport }) {
           </div>
           <p className="text-[12px] text-[var(--text-2)]">
             Search winner on search window: {best.search.fourHitCount} four-hits, {best.search.threePlusHitCount} 3+ hits, avg{' '}
-            {best.search.avgHits.toFixed(3)}. Live default on the same held-out draws: {live.oos.fourHitCount} four-hits,{' '}
+            {best.search.avgHits.toFixed(3)}. Live call on the same held-out draws: {live.oos.fourHitCount} four-hits,{' '}
             {live.oos.threePlusHitCount} 3+ hits, avg {live.oos.avgHits.toFixed(3)}.
           </p>
           <ChancePanel metrics={best.oos} compact showNote={false} />
@@ -1180,6 +1181,169 @@ function TailSearchPanel() {
   );
 }
 
+function TuningPanel() {
+  const [tick, setTick] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [approving, setApproving] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const run = useAsync(async () => {
+    const response = await api.getLatestTuning();
+    return response.run;
+  }, [tick]);
+
+  async function evaluate() {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.runTuningEvaluation();
+      setTick((t) => t + 1);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Tuning evaluation failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function approve(candidateId: string) {
+    setApproving(candidateId);
+    setError(null);
+    try {
+      await api.approveTuning(candidateId);
+      setTick((t) => t + 1);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Tuning approval failed');
+    } finally {
+      setApproving(null);
+    }
+  }
+
+  const data = run.data;
+
+  return (
+    <Card>
+      <PanelHeader
+        title="Strategy 2 auto-tuner"
+        subtitle="Scores every weight variant plus the live ensemble on the same search/OOS windows. Suggest-only: the live call changes only when you approve."
+        right={<GitCompareArrows size={16} className="text-[var(--text-3)]" />}
+      />
+      <div className="flex flex-wrap items-center gap-3 p-5">
+        <Button onClick={evaluate} loading={busy}>
+          <Play size={15} /> Run evaluation
+        </Button>
+        <span className="text-[11.5px] text-[var(--text-3)]">
+          Same prediction code path as the live engine. Runs every 6 hours on the worker; manual runs use the cached report.
+        </span>
+      </div>
+      {error ? <div className="px-5 pb-4 text-[12.5px] text-[var(--coral)]">{error}</div> : null}
+      {run.loading ? (
+        <div className="p-5">
+          <Spinner />
+        </div>
+      ) : !data ? (
+        <div className="px-5 pb-5">
+          <EmptyState
+            title="No evaluation yet"
+            description="Run the evaluation to score the variants and the ensemble on the held-out window."
+          />
+        </div>
+      ) : (
+        <div className="space-y-4 p-5 pt-0">
+          <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--text-2)]">
+            <Badge tone="sky">Live now: {data.liveLabel}</Badge>
+            <span>
+              OOS window {data.windows.oos.startDate ?? '—'} → {data.windows.oos.endDate ?? '—'} ·{' '}
+              {data.windows.oos.testedDraws} draws · evaluated {formatDate(data.createdAt)}
+            </span>
+          </div>
+
+          <div
+            className={`rounded-lg border px-4 py-3 text-[12.5px] ${
+              data.recommendation.action === 'promote'
+                ? 'border-[var(--gold)]/40 bg-[var(--gold)]/10 text-[#ffe3a3]'
+                : 'border-[var(--surface-3)] bg-[var(--surface-2)] text-[var(--text-2)]'
+            }`}
+          >
+            {data.recommendation.action === 'promote' ? (
+              <>
+                <span className="font-semibold">Suggested change:</span> {data.recommendation.reason}
+              </>
+            ) : (
+              data.recommendation.reason
+            )}
+          </div>
+
+          {data.applied ? (
+            <div className="rounded-lg border border-[var(--mint)]/40 bg-[var(--mint)]/10 px-4 py-3 text-[12.5px] text-[#9ff0d0]">
+              Last approved: {data.applied.label} on {formatDate(data.applied.at)}
+            </div>
+          ) : null}
+
+          <div className="overflow-x-auto">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Candidate</th>
+                  <th className="text-right">OOS · 4+ / 3+ / avg hits</th>
+                  <th className="text-right">z vs chance</th>
+                  <th className="text-right">z vs live</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {[...data.candidates]
+                  .sort((a, b) => (b.zVsLive ?? -999) - (a.zVsLive ?? -999))
+                  .map((candidate) => {
+                    const isLive = candidate.id === 'ensemble';
+                    const isSuggested =
+                      data.recommendation.action === 'promote' && data.recommendation.candidateId === candidate.id;
+                    return (
+                      <tr key={candidate.id} className={isLive ? '!bg-[var(--surface-2)]' : undefined}>
+                        <td>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="strong">{candidate.label}</span>
+                            {isLive ? <Badge tone="sky">Live now</Badge> : null}
+                            {isSuggested ? <Badge tone="gold">Suggested</Badge> : null}
+                          </div>
+                        </td>
+                        <td className="mono text-right">
+                          {candidate.oos.fourHitCount} / {candidate.oos.threePlusHitCount} /{' '}
+                          {candidate.oos.avgHits.toFixed(3)}
+                        </td>
+                        <td className="mono text-right">
+                          {candidate.zVsChance >= 0 ? '+' : ''}
+                          {candidate.zVsChance.toFixed(2)}
+                        </td>
+                        <td className="mono text-right">
+                          {candidate.zVsLive === null ? '—' : `${candidate.zVsLive >= 0 ? '+' : ''}${candidate.zVsLive.toFixed(2)}`}
+                        </td>
+                        <td className="text-right">
+                          {isSuggested ? (
+                            <Button variant="secondary" size="sm" onClick={() => approve(candidate.id)} loading={approving === candidate.id}>
+                              Approve
+                            </Button>
+                          ) : null}
+                        </td>
+                      </tr>
+                    );
+                  })}
+              </tbody>
+            </table>
+          </div>
+
+          <p className="text-[11.5px] leading-relaxed text-[var(--text-3)]">
+            z vs chance compares the candidate's held-out average (booster included) to the 0.714 chance-level mean;
+            z vs live compares it to the ensemble on the same held-out draws. A suggestion appears only when a variant
+            clears z = +1.96 (p &lt; 0.05). Approving applies the change to the live call for both sessions and is
+            recorded. Lottery draws are random — a statistically significant result can still be luck, and none of
+            these figures is a guarantee of future hits.
+          </p>
+        </div>
+      )}
+    </Card>
+  );
+}
+
 export default function AdminBacktesting() {
   const [drawType, setDrawType] = useState<DrawType>('lunchtime');
 
@@ -1213,6 +1377,8 @@ export default function AdminBacktesting() {
       </div>
 
       <DiagnosticsPanel />
+
+      <TuningPanel />
 
       <TailSearchPanel />
 

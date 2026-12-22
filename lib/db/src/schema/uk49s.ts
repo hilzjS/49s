@@ -1,4 +1,4 @@
-import { pgTable, text, integer, timestamp, boolean, real, serial, pgEnum, index, uniqueIndex } from "drizzle-orm/pg-core";
+import { pgTable, text, integer, timestamp, boolean, real, serial, pgEnum, index, uniqueIndex, jsonb, date } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 
@@ -333,6 +333,27 @@ export const uk49sPredictions = pgTable("uk49s_predictions", {
   index("uk49s_predictions_type_date_idx").on(table.drawType, table.predictionDate),
 ]);
 
+// Strategy 2 auto-tuner evaluations. Each row is one evaluation pass; the
+// live config is NEVER written here — a suggested change applies only when
+// the owner approves it, which is recorded in the applied_* columns.
+export const uk49sTuningRuns = pgTable("tuning_runs", {
+  id: serial("id").primaryKey(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  liveMode: text("live_mode").notNull(),
+  liveWeights: jsonb("live_weights").notNull(),
+  searchStart: date("search_start", { mode: "string" }),
+  searchEnd: date("search_end", { mode: "string" }),
+  searchTested: integer("search_tested").notNull().default(0),
+  oosStart: date("oos_start", { mode: "string" }),
+  oosEnd: date("oos_end", { mode: "string" }),
+  oosTested: integer("oos_tested").notNull().default(0),
+  candidates: jsonb("candidates").notNull(),
+  recommendation: jsonb("recommendation").notNull(),
+  appliedCandidate: text("applied_candidate"),
+  appliedLabel: text("applied_label"),
+  appliedAt: timestamp("applied_at"),
+});
+
 // Insert schemas for validation
 export const insertUk49sDrawSchema = createInsertSchema(uk49sDraws).omit({ id: true });
 export const insertUk49sScrapeRunSchema = createInsertSchema(uk49sScrapeRuns).omit({ id: true });
@@ -341,6 +362,7 @@ export const insertUk49sOptimizerConfigSchema = createInsertSchema(uk49sOptimize
 export const insertUk49sOptimizerRunSchema = createInsertSchema(uk49sOptimizerRuns).omit({ id: true });
 export const insertUk49sBacktestRunSchema = createInsertSchema(uk49sBacktestRuns).omit({ id: true });
 export const insertUk49sPredictionSchema = createInsertSchema(uk49sPredictions).omit({ id: true });
+export const insertUk49sTuningRunSchema = createInsertSchema(uk49sTuningRuns).omit({ id: true });
 export const insertUserSubscriptionSchema = createInsertSchema(userSubscriptions).omit({ id: true });
 
 // Type exports
