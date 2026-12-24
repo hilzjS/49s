@@ -16,13 +16,16 @@
 
 import { db } from "@workspace/db";
 import {
+  uk49sPredictions,
   uk49sTuningRuns,
   ensembleAverageWeights,
   SUPERHYBRID_WEIGHT_ORDER,
+  type DrawType,
   type SuperHybridWeights,
   type TailSearchMetrics,
 } from "@workspace/db/schema";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
+import { DROUGHT_ZERO_RUN, isLiveDrought, pickDroughtCandidate } from "./tuning-logic";
 import {
   datasetState,
   generateFlipFlopPrediction,
@@ -39,6 +42,8 @@ const CHANCE_P = 7 / 49;
 const PROMOTE_Z_THRESHOLD = 1.96;
 /** Don't re-evaluate more often than this while no new draw has landed. */
 const STALE_AFTER_MS = 24 * 60 * 60 * 1000;
+/** A session that was just auto-switched is left alone for this long. */
+const AUTO_APPLY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 export interface TuningCandidateResult {
   id: string;
@@ -72,7 +77,7 @@ export interface TuningRun {
   };
   candidates: TuningCandidateResult[];
   recommendation: TuningRecommendation;
-  applied: { candidateId: string; label: string; at: string } | null;
+  applied: { candidateId: string; label: string; at: string; reason: string | null } | null;
 }
 
 function round(value: number, digits = 3): number {
@@ -222,7 +227,12 @@ function rowToRun(row: typeof uk49sTuningRuns.$inferSelect): TuningRun {
     candidates: (row.candidates ?? []) as TuningCandidateResult[],
     recommendation: (row.recommendation ?? {}) as TuningRecommendation,
     applied: row.appliedCandidate
-      ? { candidateId: row.appliedCandidate, label: row.appliedLabel ?? row.appliedCandidate, at: (row.appliedAt ?? new Date()).toISOString() }
+      ? {
+          candidateId: row.appliedCandidate,
+          label: row.appliedLabel ?? row.appliedCandidate,
+          at: (row.appliedAt ?? new Date()).toISOString(),
+          reason: row.appliedReason ?? null,
+        }
       : null,
   };
 }
@@ -234,12 +244,14 @@ export async function getLatestTuningRun(): Promise<TuningRun | null> {
 }
 
 /**
- * Applies an evaluated candidate as the live call. Only the owner's explicit
- * approval calls this; the change and its provenance are recorded on the run.
- * "ensemble" re-arms the Strategy 2 ensemble; any other id applies that
- * variant's exact evaluated weights.
+ * Applies an evaluated candidate as the live call and records why. Used both
+ * for manual owner approval and for the auto-drought switch; the reason is
+ * stored on the run so every live change is attributable.
  */
-export async function applyApprovedTuning(candidateId: string): Promise<{
+async function applyTuningCandidate(
+  candidateId: string,
+  reason: string,
+): Promise<{
   config: { lunchtime: SuperHybridConfig; teatime: SuperHybridConfig };
   run: TuningRun | null;
 }> {
@@ -256,7 +268,7 @@ export async function applyApprovedTuning(candidateId: string): Promise<{
   // Regenerate the pending flip-flop row so the live call reflects the change
   // immediately rather than waiting for the next draw.
   await generateFlipFlopPrediction().catch((error: unknown) => {
-    logger.warn({ error }, "Flip-flop regeneration after tuning approval failed");
+    logger.warn({ error }, "Flip-flop regeneration after tuning apply failed");
   });
 
   await db
@@ -265,13 +277,137 @@ export async function applyApprovedTuning(candidateId: string): Promise<{
       appliedCandidate: candidateId,
       appliedLabel: candidate.label,
       appliedAt: new Date(),
+      appliedReason: reason,
     })
     .where(eq(uk49sTuningRuns.id, run.id));
 
   logger.info(
-    { runId: run.id, candidateId, mode, weights: SUPERHYBRID_WEIGHT_ORDER.map((k) => `${k}:${weights[k]}`) },
-    "Tuning suggestion approved — live call updated",
+    { runId: run.id, candidateId, mode, reason, weights: SUPERHYBRID_WEIGHT_ORDER.map((k) => `${k}:${weights[k]}`) },
+    "Tuning candidate applied to the live call",
   );
 
   return { config, run: await getLatestTuningRun() };
+}
+
+/**
+ * Applies an evaluated candidate as the live call. Only the owner's explicit
+ * approval calls this; the change and its provenance are recorded on the run.
+ * "ensemble" re-arms the Strategy 2 ensemble; any other id applies that
+ * variant's exact evaluated weights.
+ */
+export async function applyApprovedTuning(candidateId: string): Promise<{
+  config: { lunchtime: SuperHybridConfig; teatime: SuperHybridConfig };
+  run: TuningRun | null;
+}> {
+  return applyTuningCandidate(candidateId, "manual-approval");
+}
+
+/**
+ * The session's most recent live results, newest first: total hits
+ * (mains + booster) for each matched prediction row. Pending rows carry no
+ * result and are excluded. `drought` is true when the last DROUGHT_ZERO_RUN
+ * results are all zero-hit — the live line has gone cold.
+ */
+export async function getSessionDroughtState(drawType: DrawType): Promise<{
+  hits: (number | null)[];
+  drought: boolean;
+}> {
+  const rows = await db
+    .select({
+      predictionDate: uk49sPredictions.predictionDate,
+      mainHits: uk49sPredictions.mainHits,
+      boosterHit: uk49sPredictions.boosterHit,
+    })
+    .from(uk49sPredictions)
+    .where(
+      and(eq(uk49sPredictions.status, "matched"), eq(uk49sPredictions.drawType, drawType)),
+    )
+    .orderBy(desc(uk49sPredictions.predictionDate))
+    .limit(DROUGHT_ZERO_RUN);
+
+  const hits = rows.map((row) =>
+    row.mainHits === null ? null : row.mainHits + (row.boosterHit ? 1 : 0),
+  );
+  return { hits, drought: isLiveDrought(hits) };
+}
+
+/**
+ * Auto-drought switch (Strategy 2, "3rd engine" auto-optimizer): when a
+ * session's live call has gone cold — its last DROUGHT_ZERO_RUN results all
+ * zero-hit — the tuner's best held-out candidate from the latest evaluation
+ * replaces the live weights for both sessions. The switch is recorded with
+ * reason `auto-drought:<session>` on the tuning run, and a 24 h cooldown
+ * prevents churn. Never fires when the chosen weights are already live.
+ */
+export async function maybeAutoApplyOnDrought(): Promise<{
+  switched: DrawType[];
+  reasons: string[];
+}> {
+  const switched: DrawType[] = [];
+  const reasons: string[] = [];
+
+  const run = await getLatestTuningRun();
+  if (!run) {
+    return { switched, reasons: ["No tuning evaluation exists yet — nothing to auto-apply."] };
+  }
+
+  for (const drawType of ["lunchtime", "teatime"] as DrawType[]) {
+    const { drought } = await getSessionDroughtState(drawType);
+    if (!drought) continue;
+
+    const reasonTag = `auto-drought:${drawType}`;
+    if (
+      run.applied &&
+      run.applied.reason === reasonTag &&
+      Date.now() - new Date(run.applied.at).getTime() < AUTO_APPLY_COOLDOWN_MS
+    ) {
+      reasons.push(`${drawType}: in drought but recently auto-switched — cooldown.`);
+      continue;
+    }
+
+    const picked = pickDroughtCandidate(run.candidates);
+    if (!picked) {
+      reasons.push(`${drawType}: in drought but no challenger candidate exists.`);
+      continue;
+    }
+    const candidate = run.candidates.find((c) => c.id === picked.id);
+    if (!candidate) {
+      reasons.push(`${drawType}: in drought but the picked candidate is not in the run.`);
+      continue;
+    }
+
+    // No churn: skip when the session's live weights already match the pick.
+    const config = await getSuperHybridConfig(drawType);
+    const liveWeights = config.mode === "ensemble" ? ensembleAverageWeights() : config.weights;
+    const alreadyLive =
+      candidate.id === "ensemble"
+        ? config.mode === "ensemble"
+        : SUPERHYBRID_WEIGHT_ORDER.every(
+            (key) => Math.abs(liveWeights[key] - candidate.weights[key]) < 1e-9,
+          );
+    if (alreadyLive) {
+      reasons.push(`${drawType}: in drought but the best candidate is already live.`);
+      continue;
+    }
+
+    const honestNote =
+      candidate.zVsChance >= PROMOTE_Z_THRESHOLD
+        ? `best held-out candidate (z vs chance ${candidate.zVsChance.toFixed(2)})`
+        : `best held-out candidate, but not statistically significant (z vs chance ${candidate.zVsChance.toFixed(2)}) — a cold streak is not proof it will do better`;
+    logger.warn(
+      { drawType, candidateId: candidate.id, zeroRun: DROUGHT_ZERO_RUN },
+      `Live ${drawType} line has gone cold (${DROUGHT_ZERO_RUN} zero-hit results in a row) — auto-applying ${candidate.label} (${honestNote})`,
+    );
+
+    try {
+      await applyTuningCandidate(candidate.id, reasonTag);
+      switched.push(drawType);
+      reasons.push(`${drawType}: drought — applied ${candidate.label} (${honestNote}).`);
+    } catch (error) {
+      reasons.push(`${drawType}: drought switch failed: ${error instanceof Error ? error.message : String(error)}`);
+      logger.error({ error, drawType }, "Auto-drought switch failed");
+    }
+  }
+
+  return { switched, reasons };
 }

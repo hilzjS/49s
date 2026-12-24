@@ -352,6 +352,7 @@ export const uk49sTuningRuns = pgTable("tuning_runs", {
   appliedCandidate: text("applied_candidate"),
   appliedLabel: text("applied_label"),
   appliedAt: timestamp("applied_at"),
+  appliedReason: text("applied_reason"),
 });
 
 // Insert schemas for validation

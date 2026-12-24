@@ -41,6 +41,8 @@ import {
 import {
   applyApprovedTuning,
   getLatestTuningRun,
+  getSessionDroughtState,
+  maybeAutoApplyOnDrought,
   runTuningEvaluation,
 } from "../lib/tuning-service";
 
@@ -230,6 +232,23 @@ router.post("/tuning/approve", requireAdmin, async (req: Request, res: Response)
     const message = error instanceof Error ? error.message : "Tuning approval failed";
     logger.error({ error, candidateId }, "Strategy 2 tuning approval failed");
     res.status(400).json({ success: false, error: message });
+  }
+});
+
+// Admin-only: run the auto-drought check now. Reports (and possibly applies)
+// the cold-streak switch; the worker does the same every draw check when
+// TUNING_AUTO_APPLY=true is set in its environment.
+router.post("/tuning/auto-apply/check", requireAdmin, async (_req: Request, res: Response) => {
+  try {
+    const result = await maybeAutoApplyOnDrought();
+    const [lunch, tea] = await Promise.all([
+      getSessionDroughtState("lunchtime"),
+      getSessionDroughtState("teatime"),
+    ]);
+    res.json({ success: true, ...result, drought: { lunchtime: lunch, teatime: tea } });
+  } catch (error) {
+    logger.error({ error }, "Auto-drought check failed");
+    res.status(500).json({ success: false, error: "Auto-drought check failed" });
   }
 });
 

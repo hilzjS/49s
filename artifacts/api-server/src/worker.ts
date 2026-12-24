@@ -1,7 +1,7 @@
 import { pool } from "@workspace/db";
 import { logger } from "./lib/logger";
 import { runDailyPredictionUpdate, runDrawCheck } from "./lib/auto-predictions";
-import { runTuningEvaluationIfStale } from "./lib/tuning-service";
+import { maybeAutoApplyOnDrought, runTuningEvaluationIfStale } from "./lib/tuning-service";
 
 /**
  * Long-running worker that hosts only the automatic jobs that Vercel serverless
@@ -28,10 +28,20 @@ function safeAutoUpdate(): void {
 }
 
 function safeDrawCheck(): void {
-  void runDrawCheck().catch((error: unknown) => {
-    // Same rule: a failed check is logged and retried on the next minute.
-    logger.error({ error }, "Awaiting-draw check failed");
-  });
+  void runDrawCheck()
+    .then(() => {
+      // The auto-drought switch (Strategy 2 optimizer) stays inert until the
+      // operator enables it: TUNING_AUTO_APPLY=true in the worker environment.
+      if (process.env.TUNING_AUTO_APPLY === "true") {
+        void maybeAutoApplyOnDrought().catch((error: unknown) => {
+          logger.error({ error }, "Auto-drought check failed");
+        });
+      }
+    })
+    .catch((error: unknown) => {
+      // Same rule: a failed check is logged and retried on the next minute.
+      logger.error({ error }, "Awaiting-draw check failed");
+    });
 }
 
 function safeTuning(): void {

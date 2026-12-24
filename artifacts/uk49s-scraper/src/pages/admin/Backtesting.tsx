@@ -1275,7 +1275,12 @@ function TuningPanel() {
 
           {data.applied ? (
             <div className="rounded-lg border border-[var(--mint)]/40 bg-[var(--mint)]/10 px-4 py-3 text-[12.5px] text-[#9ff0d0]">
-              Last approved: {data.applied.label} on {formatDate(data.applied.at)}
+              Last applied: {data.applied.label} on {formatDate(data.applied.at)}
+              {data.applied.reason ? (
+                <div className="mt-1 text-[11.5px] text-[var(--mint)]/70">
+                  Reason: {data.applied.reason}
+                </div>
+              ) : null}
             </div>
           ) : null}
 

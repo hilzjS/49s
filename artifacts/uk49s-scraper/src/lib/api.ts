@@ -450,7 +450,7 @@ export interface TuningRun {
   };
   candidates: TuningCandidateResult[];
   recommendation: TuningRecommendation;
-  applied: { candidateId: string; label: string; at: string } | null;
+  applied: { candidateId: string; label: string; at: string; reason: string | null } | null;
 }
 
 export interface ScrapeRun {
