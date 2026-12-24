@@ -1646,7 +1646,7 @@ export function ensembleAverageWeights(
 
 /** The Strategy 2 candidate: every variant's scoring, averaged. */
 export const ENSEMBLE_CANDIDATE_ID = "ensemble";
-export const ENSEMBLE_LABEL = "Ensemble (Strategy 2 — live)";
+export const ENSEMBLE_LABEL = "Ensemble (Strategy 2)";
 
 function tailExtendedConfig(candidate: TailSearchCandidate): SuperHybridExtendedConfig | undefined {
   if (candidate.selection !== "diversified") return undefined;
@@ -1818,8 +1818,10 @@ export async function runTailWeightSearch(
     ...candidates[candidateIndex],
     rank: position + 1,
     isBest: position === 0,
-    // The live call is the ensemble (Strategy 2), not the code's DEFAULT weights.
-    isDefault: candidates[candidateIndex].id === ENSEMBLE_CANDIDATE_ID,
+    // Which candidate is the live call depends on the live config, which the
+    // engine cannot see; the service layer marks isDefault on the candidate
+    // whose weights and selection match the live config.
+    isDefault: false,
     search: searchMetrics[candidateIndex],
     oos: oosMetrics[candidateIndex],
   }));

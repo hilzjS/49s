@@ -1045,14 +1045,25 @@ let tailSearchCache: { key: string; promise: Promise<TailSearchReport> } | null 
 /**
  * Runs the 4-hit tail weight search over the full draw history and caches the
  * report per dataset state. Diagnostic only: no config or prediction is written.
+ * Marks the candidate whose weights and selection match the live config as the
+ * live call (isDefault), so the report always points at the real live model.
  */
 export async function getTailWeightSearch(): Promise<TailSearchReport> {
   const state = await datasetState();
   if (tailSearchCache && tailSearchCache.key === state.key) return tailSearchCache.promise;
 
   const promise = (async () => {
-    const draws = await db.select().from(uk49sDraws);
-    return runTailWeightSearch(draws);
+    const [draws, config] = await Promise.all([
+      db.select().from(uk49sDraws),
+      getSuperHybridConfig("lunchtime"),
+    ]);
+    const report = await runTailWeightSearch(draws);
+    const liveWeights = weightsForMode(config);
+    for (const candidate of report.candidates) {
+      candidate.isDefault =
+        candidate.selection === "weighted" && sameWeights(candidate.weights, liveWeights);
+    }
+    return report;
   })();
 
   tailSearchCache = { key: state.key, promise };

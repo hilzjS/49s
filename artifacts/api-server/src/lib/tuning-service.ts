@@ -112,8 +112,8 @@ function buildRecommendation(
       z: top ? round(top.z) : null,
       reason:
         top && top.z > -Infinity
-          ? `No variant beats the live ensemble with statistical significance on the held-out window (best: ${top.label}, z = ${round(top.z).toFixed(2)} vs live). Keep the current ensemble.`
-          : "No challenger could be scored on the held-out window. Keep the current ensemble.",
+          ? `No variant beats the live call with statistical significance on the held-out window (best: ${top.label}, z = ${round(top.z).toFixed(2)} vs live). Keep the current live call.`
+          : "No challenger could be scored on the held-out window. Keep the current live call.",
     };
   }
 
@@ -122,7 +122,7 @@ function buildRecommendation(
     candidateId: best.id,
     label: best.label,
     z: round(best.zVsLive),
-    reason: `${best.label} beats the live ensemble on the held-out window with z = ${best.zVsLive.toFixed(2)} (p < 0.05). Approving applies it as the live call.`,
+    reason: `${best.label} beats the live call on the held-out window with z = ${best.zVsLive.toFixed(2)} (p < 0.05). Approving applies it as the live call.`,
   };
 }
 
@@ -134,13 +134,16 @@ function buildRecommendation(
 export async function runTuningEvaluation(): Promise<TuningRun> {
   const report = await getTailWeightSearch();
   const config = await getSuperHybridConfig("lunchtime");
-  const live = report.candidates.find((c) => c.id === "ensemble");
+  const live =
+    report.candidates.find((c) => c.isDefault) ??
+    report.candidates.find((c) => c.id === "ensemble");
+  const liveId = live?.id ?? "ensemble";
   const liveOos = live?.oos ?? null;
 
   const candidates: TuningCandidateResult[] = report.candidates.map((c) => {
     const n = c.oos.testedDraws;
     let zVsLive: number | null = null;
-    if (c.id !== "ensemble" && liveOos && n > 0 && liveOos.testedDraws > 0) {
+    if (c.id !== liveId && liveOos && n > 0 && liveOos.testedDraws > 0) {
       const seDiff = Math.sqrt(
         seOfMean(n) ** 2 + seOfMean(liveOos.testedDraws) ** 2,
       );
@@ -157,7 +160,7 @@ export async function runTuningEvaluation(): Promise<TuningRun> {
     };
   });
 
-  const recommendation = buildRecommendation(candidates, "ensemble");
+  const recommendation = buildRecommendation(candidates, liveId);
   const liveWeights = config.mode === "ensemble" ? ensembleAverageWeights() : config.weights;
 
   const [stored] = await db
@@ -365,7 +368,17 @@ export async function maybeAutoApplyOnDrought(): Promise<{
       continue;
     }
 
-    const picked = pickDroughtCandidate(run.candidates);
+    // The live call is the session's current config, not a fixed candidate id:
+    // exclude it from the challenger pool and skip when the pick matches it.
+    const config = await getSuperHybridConfig(drawType);
+    const liveWeights = config.mode === "ensemble" ? ensembleAverageWeights() : config.weights;
+    const liveCandidate = run.candidates.find((c) =>
+      SUPERHYBRID_WEIGHT_ORDER.every(
+        (key) => Math.abs(c.weights[key] - liveWeights[key]) < 1e-9,
+      ),
+    );
+
+    const picked = pickDroughtCandidate(run.candidates, liveCandidate?.id ?? "ensemble");
     if (!picked) {
       reasons.push(`${drawType}: in drought but no challenger candidate exists.`);
       continue;
@@ -377,8 +390,6 @@ export async function maybeAutoApplyOnDrought(): Promise<{
     }
 
     // No churn: skip when the session's live weights already match the pick.
-    const config = await getSuperHybridConfig(drawType);
-    const liveWeights = config.mode === "ensemble" ? ensembleAverageWeights() : config.weights;
     const alreadyLive =
       candidate.id === "ensemble"
         ? config.mode === "ensemble"
