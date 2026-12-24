@@ -23,9 +23,11 @@ import {
   uk49sPredictions,
   userSubscriptions,
   DEFAULT_SUPERHYBRID_WEIGHTS,
+  ENSEMBLE_LABEL,
   SUPERHYBRID_STRATEGY,
   SUPERHYBRID_VERSION,
   SUPERHYBRID_WEIGHT_ORDER,
+  TAIL_SEARCH_CANDIDATES,
   drawTimeFor,
   flipFlopSourceOf,
   flipFlopTargetOf,
@@ -480,6 +482,7 @@ export async function getSuperHybridNextPrediction(): Promise<
 
   // Same engine and weights as the walk-forward backtest (single code path).
   const config = await getSuperHybridConfig(targetType);
+  const liveLabel = liveWeightsLabel(weightsForMode(config));
   const prediction = buildSuperHybridPrediction({
     before,
     targetType,
@@ -516,7 +519,9 @@ export async function getSuperHybridNextPrediction(): Promise<
       version: config.version,
       modelConfigId: config.id,
       mode: config.mode,
-      sourceLabel: `Predicting ${SESSION_LABEL[targetType]} — Source: ${SESSION_LABEL[source.drawType]} ${source.draw_date}`,
+      sourceLabel:
+        `Predicting ${SESSION_LABEL[targetType]} — Source: ${SESSION_LABEL[source.drawType]} ${source.draw_date}` +
+        (liveLabel ? ` · ${liveLabel}` : ""),
       cycle: {
         sourceSession: source.drawType,
         sourceDate: source.draw_date,
@@ -582,6 +587,7 @@ export async function getSuperHybridCoverage(
     const before = allAsc.filter((draw) => `${draw.draw_date}T${draw.draw_time}` < targetKey);
 
     const config = await getSuperHybridConfig(targetType);
+    const liveLabel = liveWeightsLabel(weightsForMode(config));
     const predictions = buildSuperHybridCoveragePrediction({
       before,
       targetType,
@@ -603,7 +609,9 @@ export async function getSuperHybridCoverage(
       weights: config.weights,
       version: config.version,
       modelConfigId: config.id,
-      sourceLabel: `Predicting ${SESSION_LABEL[targetType]} — Source: ${SESSION_LABEL[source.drawType]} ${source.draw_date}`,
+      sourceLabel:
+        `Predicting ${SESSION_LABEL[targetType]} — Source: ${SESSION_LABEL[source.drawType]} ${source.draw_date}` +
+        (liveLabel ? ` · ${liveLabel}` : ""),
       cycleKey: `${targetDate}|${targetType}`,
       lines: predictions.map((p) => ({
         numbers: p.numbers,
@@ -670,6 +678,16 @@ function sameWeights(a: Partial<SuperHybridWeights> | null, b: SuperHybridWeight
   return SUPERHYBRID_WEIGHT_ORDER.every(
     (key) => typeof a[key] === "number" && Math.abs((a[key] as number) - b[key]) < 1e-9,
   );
+}
+
+/** The tail-search candidate label matching these live weights, if any. */
+function liveWeightsLabel(weights: SuperHybridWeights): string | null {
+  const match = TAIL_SEARCH_CANDIDATES.find(
+    (candidate) => candidate.selection === "weighted" && sameWeights(candidate.weights, weights),
+  );
+  if (match) return match.label;
+  if (sameWeights(ensembleAverageWeights(TAIL_SEARCH_CANDIDATES), weights)) return ENSEMBLE_LABEL;
+  return null;
 }
 
 /**
