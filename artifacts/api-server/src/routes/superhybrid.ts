@@ -35,6 +35,8 @@ import {
   getTailWeightSearch,
   generateFlipFlopPrediction,
   updateSuperHybridWeights,
+  weightsForMode,
+  liveWeightsLabel,
   runAblationBacktest,
   runWalkForwardValidation as runWalkForwardValidationService,
 } from "../lib/superhybrid-service";
@@ -271,20 +273,33 @@ router.post("/backtest", requireAdmin, async (req: Request, res: Response) => {
       return;
     }
 
+    // The backtest replays the live model by default (same config the live
+    // prediction uses); explicit weights in the request still override it for
+    // experiments.
+    const config = await getSuperHybridConfig(drawType ?? "lunchtime");
+    const weightsRequested =
+      req.body?.weights != null &&
+      SUPERHYBRID_WEIGHT_ORDER.some((key) => req.body.weights[key] !== undefined);
+    const weights = weightsRequested ? resolveWeights(req.body.weights) : weightsForMode(config);
+
     const report = await runSuperHybridBacktestAsync(draws, {
-      weights: resolveWeights(req.body?.weights),
+      weights,
       only: drawType,
       startDate,
       endDate,
       maxTests,
     });
 
-    const config = await getSuperHybridConfig(drawType ?? "lunchtime");
     const meta = {
       strategy: report.strategy,
       version: config.version,
       modelConfigId: config.id,
       lookback: config.lookback,
+      mode: config.mode,
+      weights: weightsForMode(config),
+      liveLabel:
+        liveWeightsLabel(weightsForMode(config)) ??
+        (config.mode === "ensemble" ? "Ensemble (Strategy 2)" : "Variant weights"),
       targetSession: drawType ?? "both",
       sourceSession: drawType ? (drawType === "lunchtime" ? "teatime" : "lunchtime") : "opposite",
     };
@@ -334,7 +349,11 @@ router.post("/backtest/latest/:drawType", requireAdmin, async (req: Request, res
       return;
     }
 
-    const report = await runSuperHybridBacktestAsync(draws, { only: drawType });
+    const config = await getSuperHybridConfig(drawType);
+    const report = await runSuperHybridBacktestAsync(draws, {
+      only: drawType,
+      weights: weightsForMode(config),
+    });
 
     if (report.testedDraws === 0) {
       res.json({ success: true, backtest: null });
@@ -382,7 +401,12 @@ router.post("/backtest/history/:drawType", requireAdmin, async (req: Request, re
       return;
     }
 
-    const report = await runSuperHybridBacktestAsync(draws, { only: drawType, maxTests: limit });
+    const config = await getSuperHybridConfig(drawType);
+    const report = await runSuperHybridBacktestAsync(draws, {
+      only: drawType,
+      maxTests: limit,
+      weights: weightsForMode(config),
+    });
 
     const backtests = report.runs.map((run, idx) => {
       const totalHits = run.mainHits + (run.boosterHit ? 1 : 0);

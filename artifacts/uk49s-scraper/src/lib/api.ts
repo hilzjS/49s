@@ -318,6 +318,9 @@ export interface SuperHybridModelMeta {
   version: string;
   modelConfigId: number | null;
   lookback: number;
+  mode: string;
+  weights: SuperHybridWeights;
+  liveLabel: string;
   targetSession: DrawType | 'both';
   sourceSession: string;
 }

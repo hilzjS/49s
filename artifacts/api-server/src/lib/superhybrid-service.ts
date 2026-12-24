@@ -681,7 +681,7 @@ function sameWeights(a: Partial<SuperHybridWeights> | null, b: SuperHybridWeight
 }
 
 /** The tail-search candidate label matching these live weights, if any. */
-function liveWeightsLabel(weights: SuperHybridWeights): string | null {
+export function liveWeightsLabel(weights: SuperHybridWeights): string | null {
   const match = TAIL_SEARCH_CANDIDATES.find(
     (candidate) => candidate.selection === "weighted" && sameWeights(candidate.weights, weights),
   );

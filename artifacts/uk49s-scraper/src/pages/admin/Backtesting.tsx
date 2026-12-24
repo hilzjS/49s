@@ -587,7 +587,7 @@ function SuperHybridBacktest() {
             <div className="grid grid-cols-2 gap-4 p-5 sm:grid-cols-4">
               <div>
                 <p className="eyebrow">Model</p>
-                <p className="mono mt-1 text-[13px] text-[var(--text)]">SuperHybrid</p>
+                <p className="mono mt-1 text-[13px] text-[var(--text)]">{meta.liveLabel}</p>
               </div>
               <div>
                 <p className="eyebrow">Version</p>
