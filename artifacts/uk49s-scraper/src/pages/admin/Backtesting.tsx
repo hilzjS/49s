@@ -213,7 +213,7 @@ function LivePrediction() {
   return (
     <Card>
       <PanelHeader
-        title="Live flip-flop call"
+        title="Live call (superhybrid-v1)"
         subtitle={state.data?.error ?? 'Latest actual draw → opposite session'}
         right={<Shuffle size={16} className="text-[var(--text-3)]" />}
       />
