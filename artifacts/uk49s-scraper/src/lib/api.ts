@@ -426,7 +426,7 @@ export interface TailSearchReport {
 export interface TuningCandidateResult extends TailSearchCandidateResult {
   /** Standardised difference from the chance-level mean on the OOS window. */
   zVsChance: number;
-  /** Standardised difference from the live ensemble on the same OOS draws. */
+  /** Standardised difference from the live call on the same OOS draws; null for the live candidate itself. */
   zVsLive: number | null;
 }
 

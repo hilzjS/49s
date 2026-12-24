@@ -1224,7 +1224,7 @@ function TuningPanel() {
     <Card>
       <PanelHeader
         title="Strategy 2 auto-tuner"
-        subtitle="Scores every weight variant plus the live ensemble on the same search/OOS windows. Suggest-only: the live call changes only when you approve."
+        subtitle="Scores every weight variant plus the live call on the same search/OOS windows. Suggest-only: the live call changes only when you approve."
         right={<GitCompareArrows size={16} className="text-[var(--text-3)]" />}
       />
       <div className="flex flex-wrap items-center gap-3 p-5">
@@ -1299,7 +1299,7 @@ function TuningPanel() {
                 {[...data.candidates]
                   .sort((a, b) => (b.zVsLive ?? -999) - (a.zVsLive ?? -999))
                   .map((candidate) => {
-                    const isLive = candidate.id === 'ensemble';
+                    const isLive = candidate.isDefault ?? candidate.zVsLive === null;
                     const isSuggested =
                       data.recommendation.action === 'promote' && data.recommendation.candidateId === candidate.id;
                     return (
@@ -1338,7 +1338,7 @@ function TuningPanel() {
 
           <p className="text-[11.5px] leading-relaxed text-[var(--text-3)]">
             z vs chance compares the candidate's held-out average (booster included) to the 0.714 chance-level mean;
-            z vs live compares it to the ensemble on the same held-out draws. A suggestion appears only when a variant
+            z vs live compares it to the live call on the same held-out draws. A suggestion appears only when a variant
             clears z = +1.96 (p &lt; 0.05). Approving applies the change to the live call for both sessions and is
             recorded. Lottery draws are random — a statistically significant result can still be luck, and none of
             these figures is a guarantee of future hits.

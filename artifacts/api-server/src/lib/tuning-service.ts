@@ -53,8 +53,10 @@ export interface TuningCandidateResult {
   oos: TailSearchMetrics;
   /** Standardised difference from the chance-level mean on the OOS window. */
   zVsChance: number;
-  /** Standardised difference from the live ensemble on the same OOS draws. */
+  /** Standardised difference from the live call on the same OOS draws; null for the live candidate. */
   zVsLive: number | null;
+  /** True when this candidate's weights are the live call. */
+  isDefault?: boolean;
 }
 
 export interface TuningRecommendation {
@@ -157,6 +159,7 @@ export async function runTuningEvaluation(): Promise<TuningRun> {
       oos: c.oos,
       zVsChance: n > 0 ? round(zScore(c.oos.avgHits, n)) : 0,
       zVsLive: zVsLive === null ? null : round(zVsLive),
+      isDefault: c.id === liveId,
     };
   });
 
